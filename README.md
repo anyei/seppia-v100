@@ -1,210 +1,95 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seppia-banner-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/seppia-banner-light.png">
-    <img alt="sfumato seppia: bare-metal C++20 and CUDA LLM inference engine" src="docs/assets/seppia-banner-dark.png" width="100%">
-  </picture>
-</p>
+# seppia-v100
 
-<h3 align="center">
-One of the fastest LLM inference engines in the world — bare-metal C++20 &amp; CUDA, zero runtime dependencies.
-</h3>
+**Run large language models fast on an old Tesla V100.**
 
-<p align="center">
-| <a href="#supported-models"><b>Models</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#serve"><b>Serve</b></a> | <a href="#chat-ui"><b>Chat UI</b></a> | <a href="#kv-cache"><b>KV Cache</b></a> | <a href="#batching"><b>Batching</b></a> | <a href="#quickstart"><b>Quickstart</b></a> | <a href="#build"><b>Build</b></a> | <a href="docs/CLI.md"><b>CLI</b></a> | <a href="#license"><b>License</b></a> |
-</p>
+The V100 is a strong card: 32 GB of very fast memory, cheap on the used market. But new inference engines have left it behind. This is a changed copy of [seppia](https://github.com/sfumato-ai/seppia), a fast engine for newer cards, made to run well on the V100.
 
-<p align="center">
-  <b>Anthropic banned us for building this, so we use Gemini Neon.</b><br><br>
-  <img alt="Anthropic account ban email" src="docs/assets/anthropic-ban.jpeg" width="300">
-</p>
+> **Unofficial.** This project is not made or supported by Sfumato AI, the makers of seppia. Please report V100 problems here, not to them.
 
-[🚨 WHY SEPPIA EXISTS 🚨](https://github.com/sfumato-ai/seppia/issues/509)
+## What can it do?
 
-`seppia` is a single-binary C++20/CUDA LLM inference engine — no Python, no PyTorch, no external runtime stack, verified at `0` register spills and `0.00 MiB` VRAM leak. Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
+All numbers were measured on **one** V100 PCIe 32 GB, limited to 200 W.
 
-- **Supported GPUs:** NVIDIA RTX 30 / 40 / 50 series (`sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_120a` Blackwell, RTX PRO 6000, and `sm_121` DGX Spark). Release installers ship `sm_86`/`sm_89`/`sm_120` fatbins — build from source with `--preset sm121` for DGX Spark (or `-DCMAKE_CUDA_ARCHITECTURES=80` for A100). `sm_75` (Turing / RTX 20 / T4) is not supported.
+| Model | Good for | Writing speed | RAM it used |
+|---|---|---|---|
+| **Qwen4-35B-A3B** | the fastest one | **233 tokens/s**\* | 35 GB |
+| **Qwen3.8-27B** | dense model, fits on the card | **110** | 35 GB |
+| **NemoChonk-Nano-95B** | larger, still quick | **134** | 75 GB |
+| **Qwen3.8-Flash-Next** | larger, long texts | **85 to 89** | 111 GB |
+| **NemoChonk-Flash-422B** | very large | **41 to 48** | about 240 GB |
+| **DeepSeek-V4.1-Flash-1214** | very large | **36** | about 280 GB |
 
-> We are shipping like crazy, we will introduce bugs, regression and fix them on the clock - we are in beta, till we hit v1.0.0 do not consider it stable but workable - love you guys 💝
+\* A token is a short word or a piece of a longer one.
 
-> [!IMPORTANT]
-> **Commercial & Enterprise Licensing (`BUSL-1.1`):** Free for personal, academic, evaluation, and commercial use under **$1M** revenue/funding. Running at **>= $1M** or offering a **hosted API**? **[Book a 15-min call](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license)** · **[enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com)** · [ENTERPRISE.md](ENTERPRISE.md)
+All six also read pictures. The answers were compared with those of stock llama.cpp on the same files, and they are practically the same. Details: [Measurements](docs/v100/MEASUREMENTS.md).
 
-<p align="center">
-  <img alt="seppia streaming Qwen4-35B-A3B UD-IQ4_XS at 804.2 tok/s in 1x real-time on one RTX 4090" src="docs/assets/seppia-demo-qwen4-1m-804tps-41ms.gif" width="100%">
-  <br><sub>1x real-time on one 24 GiB RTX 4090: Qwen4-35B-A3B UD-IQ4_XS + DFlash2 + W4A8 Vision in 20.6 GiB VRAM — 804.2 tok/s, 41 ms TTFT (<a href="docs/assets/seppia-demo-qwen4-1m-804tps-41ms.mp4">MP4</a>).</sub>
-</p>
+## How can a 422B model run on a 32 GB card?
 
----
+These large models are made of many small parts called *experts*. For each word, only a few of them work. seppia keeps the popular experts on the card and leaves the others in normal RAM, where the processor computes them. That is why the large models need a lot of RAM, and why RAM speed matters for them.
 
-## Supported Models
-- [Qwen4-35B-A3B](#qwen4-35b-a3b)
-- [Qwen3.6-35B-A3B](#qwen36-35b-a3b)
-- [NemoChonk-Nano-95B-A7B](#nemochonk-nano-95b-a7b)
-- [Muse-Glimmer-1.5-30B](#muse-glimmer-15-30b)
-- [Inkling-2-Mini](#inkling-2-mini)
+## What you need
 
-## Benchmarks
-All tables use SHA-256-sealed [`truetok`](https://github.com/chenwainuo/truetok) `eval --tier core` receipts against `seppia serve`. `Quality` is the 5-suite mean pass rate, `Solo tok/s` is the 4-suite streaming decode mean, `Prefill tok/s` and `Cache TTFT` are RULER long-context metrics, and `C=4` / `C=8` are multi-thread aggregate throughput. `seppia bench` is our separate built-in offline throughput harness without HTTP; use `truetok` for end-to-end serving comparisons.
+- **A Tesla V100 with 32 GB.** The 16 GB version has not been tried.
+- **Cooling.** V100 cards have no fan of their own. They need strong air flow from the case or an added fan.
+- **Linux with Docker** and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
+- **An NVIDIA driver that still supports the V100.** Tested with 580.173.02. The 580 series is the last one for this card.
+- **A processor with AVX2** and enough RAM for the models that keep experts there (see the table).
 
-## Qwen4-35B-A3B
-[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B): 35B MoE hybrid Gated DeltaNet + full-attention VLM with host-streamed PLE; supports NVFP4, FP8, GGUF, Safetensors, EXL3, Vision, MTP, and Hybrid DFlash2+Suffix.
+## Quick start
 
-**Recommended quants:** 3090/4090 [`UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) with `kv=int8` · 5090/PRO 6000 [`NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) or [`FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) with `dense=fp8,kv=fp8` · Drafter [`DFlash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
+**1. Build the image.** This compiles the engine. It takes one to two hours and up to 50 GB of RAM, but only once.
 
 ```bash
-# Speed
-seppia serve nvidia/Qwen4-35B-A3B-NVFP4 --drafter hybrid --drafter-path ./Qwen4-35B-A3B-DFlash2 --quant dense=fp8,kv=fp8 --ctx 140000
-# Quality
-seppia serve Qwen/Qwen4-35B-A3B-FP8 --drafter hybrid --drafter-path ./Qwen4-35B-A3B-DFlash2 --quant kv=fp8 --ctx 140000
-# GPU poor 😭
-seppia serve ./Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --vram-budget 12gb --quant kv=seal2 --embed-host --ctx auto
+git clone https://github.com/anyei/seppia-v100.git
+cd seppia-v100
+docker build -f deploy/v100/Dockerfile -t seppia-v100 .
 ```
-### Benchmark
-| GPU | Quant | Quality | Solo tok/s | Prefill tok/s | Cache TTFT | C=4 tok/s | C=8 tok/s | VRAM |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| RTX 3090 | [`UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | 81.1% | 529.0 | 8,760 | 37.2 ms | 662.4 | 718.0 | 23.0 GiB |
-| RTX 4090 | [`UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | 81.1% | 707.7 | 18,410 | 26.3 ms | 872.7 | 1,195.6 | 23.0 GiB |
-| RTX 5090 | [`NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) | 81.9% | 847.9 | 35,387 | 29.3 ms | 1,055.9 | 1,566.0 | 28.5 GiB |
-| RTX PRO 6000 | [`NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) | 81.0% | 761.4 | 36,126 | 38.6 ms | 1,037.8 | 1,329.8 | 28.6 GiB |
 
-## Qwen3.6-35B-A3B
-[Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B): 35B MoE hybrid Gated DeltaNet + full-attention VLM; supports NVFP4, FP8, GGUF, Safetensors, Vision, and Hybrid DFlash2+Suffix.
+**2. Download a model.** Qwen4 is a good first one (37 GB). The [model guide](docs/v100/MODELS.md) lists the files and the folders for every model.
 
-**Recommended quants:** 3090/4090 [`NVFP4`](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4) or [`UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) · 5090/PRO 6000 [`NVFP4`](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4) or [`FP8`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B-FP8) with `kv=fp8` · Drafter [`DFlash2`](https://huggingface.co/incoai/Qwen3.6-35B-A3B-DFlash2).
+**3. Put the files into `models/Qwen4-35B-A3B/` in this folder, the picture file into `models/Qwen4-35B-A3B/vision/`, and start.**
 
 ```bash
-# Speed
-seppia serve nvidia/Qwen3.6-35B-A3B-NVFP4 --drafter hybrid --drafter-path ./Qwen3.6-35B-A3B-DFlash2 --quant dense=fp8,kv=fp8 --ctx 140000
-# Quality
-seppia serve Qwen/Qwen3.6-35B-A3B-FP8 --drafter hybrid --drafter-path ./Qwen3.6-35B-A3B-DFlash2 --quant kv=fp8 --ctx 140000
-# GPU poor 😭
-seppia serve ./Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --vram-budget 12gb --quant kv=seal2 --ctx auto
-```
-### Benchmark
-| GPU | Quant | Quality | Solo tok/s | Prefill tok/s | Cache TTFT | C=4 tok/s | C=8 tok/s | VRAM |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| RTX 5090 | [`NVFP4`](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4) | 71.4% | 864.0 | 15,738 | 434.4 ms | 1,241.6 | 1,886.5 | 29.6 GiB |
-| RTX PRO 6000 | [`NVFP4`](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4) | 67.3% | 848.1 | 18,185 | 433.8 ms | 1,312.0 | 1,709.2 | 30.3 GiB |
-
-## NemoChonk-Nano-95B-A7B
-[mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview): Mistral 5 95B MoE VLM; supports MXFP4, GGUF, Vision, Native MTP, and hybrid CPU+GPU spilled MoE.
-
-**Recommended quants:** 3090/4090 [`UD-Q4_K_XL`](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) with `kv=int8` and hybrid spill · 5090 [`MXFP4`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) with `dense=mxfp8` and hybrid spill · PRO 6000 [`MXFP4`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) resident with MTP.
-
-```bash
-# Speed
-seppia serve mistralai/NemoChonk-Nano-95B-A7B-Preview --quant dense=mxfp8,kv=int8 --drafter mtp --ctx 140000
-# Quality
-seppia serve mistralai/NemoChonk-Nano-95B-A7B-Preview --quant dense=bf16,kv=bf16 --drafter mtp --ctx 140000
-# GPU poor 😭
-seppia serve ./NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --quant kv=int8 --spill-mode hybrid --ctx 32768
-```
-### Benchmark
-| GPU | Quant | Quality | Solo tok/s | Prefill tok/s | Cache TTFT | C=4 tok/s | C=8 tok/s | VRAM |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| RTX 3090 | [`UD-Q4_K_XL`](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) | 81.0% | 96.0 | 1,360 | 150.9 ms | 80.8 | 53.3 | 23.2 GiB |
-| RTX 5090 | [`MXFP4`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 77.7% | 169.1 | 7,578 | 8,091.2 ms | 100.5 | 101.2 | 31.4 GiB |
-| RTX PRO 6000 | [`MXFP4`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 83.6% | 240.2 | 16,386 | 66.0 ms | 410.6 | 563.5 | 57.2 GiB |
-
-## Muse-Glimmer-1.5-30B
-[meta-models/Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B): Meta 30B dense multimodal transformer with 3:1 sliding-window and full attention up to 1M context; supports NVFP4, FP8, GGUF, Unsloth `UD-Q4_K_XL`, `mmproj` Vision, and Tree-DFlash2+Suffix.
-
-**Recommended quants:** 3090 [`Q4_K`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) or [`UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) with `kv=int8` · 4090/5090/PRO 6000 [`NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) with `kv=fp8` · Drafter [`NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant).
-
-```bash
-# Speed
-seppia serve meta-models/Muse-Glimmer-1.5-30B-NVFP4 --drafter hybrid --drafter-path ./Muse-Glimmer-1.5-30B-NVFP4-assistant --quant kv=fp8 --ctx 140000
-# Quality
-seppia serve meta-models/Muse-Glimmer-1.5-30B --quant kv=bf16 --ctx 140000
-# GPU poor 😭
-seppia serve ./Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --quant kv=seal2 --ctx auto
-```
-### Benchmark
-| GPU | Quant | Quality | Solo tok/s | Prefill tok/s | Cache TTFT | C=4 tok/s | C=8 tok/s | VRAM |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| RTX PRO 6000 | [`NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | 64.2% | 317.4 | 10,392 | 213.9 ms | 344.3 | 475.3 | 27.0 GiB |
-
-## Inkling-2-Mini
-[thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): looped sliding-window + full-attention MoE supporting all 12 KV formats including 2-bit SealKV; supports NVFP4, MXFP8, EXL3, GGUF, DSpark, and DFlash2.
-
-**Recommended quants:** 3090/4090 [`NVFP4`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) or [`UD-IQ4_XS`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) with `kv=seal2` or `k8v4` · 5090/PRO 6000 [`NVFP4`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) with `dense=int8,kv=seal2` · Drafter [`DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2).
-
-```bash
-# Speed
-seppia serve thinkingmachines/Inkling-2-Mini --drafter hybrid --drafter-path ./Inkling-2-Mini-DFlash2 --quant dense=int8,kv=seal2 --ctx 262144
-# Quality
-seppia serve thinkingmachines/Inkling-2-Mini --drafter hybrid --drafter-path ./Inkling-2-Mini-DFlash2 --quant kv=seal4 --ctx 262144
-# GPU poor 😭
-seppia serve ./Inkling-2-Mini-UD-IQ4_XS.gguf --vram-budget 12gb --quant kv=seal2 --ctx auto
-```
-### Benchmark
-| GPU | Quant | Quality | Solo tok/s | Prefill tok/s | Cache TTFT | C=4 tok/s | C=8 tok/s | VRAM |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| — | — | — | — | — | — | — | — | — |
-
-*Pending `truetok --tier core` receipts. Earlier `seppia bench` runs with `NVFP4`, `kv=seal2`, and DFlash2 measured 246.0 tok/s on RTX 3090, 337.3 tok/s on RTX 4090, and 472.6 tok/s on RTX PRO 6000.*
-
-## Serve
-Single binary serving OpenAI `/v1/chat/completions` and `/v1/responses`, Anthropic `/v1/messages`, `/metrics`, and `/admin`. Supports API key auth, zero data retention via `--zdr`, vendored XGrammar structured outputs, and thinking guardrails.
-
-```bash
-# Authenticated LAN server with zero data retention
-seppia serve <model> --host 0.0.0.0 --port 8003 --api-key-file ./api.key --zdr
-# Reasoning guardrails and structured outputs
-seppia serve <model> --default-effort medium --thinking-max-tokens 2048 --thinking-loop-guard on --structured-outputs on
-# Multi-model server from an INI preset
-seppia serve --models-preset ./models.ini --port 8003
+cd deploy/v100
+docker compose -f compose.qwen4.yml up -d
+docker compose -f compose.qwen4.yml logs -f
 ```
 
-## Chat UI
-Built-in offline web app at `http://127.0.0.1:8003` with streaming chat, vision uploads, and live GPU and `tok/s` telemetry. Zero external assets or frontend build steps required.
+Models in another place, another port or another card? Copy `.env.example` to `.env` and change it there.
 
-```bash
-# Launch server with built-in web UI at http://127.0.0.1:8003
-seppia serve <model> --ctx auto
-# Same web UI plus live terminal telemetry HUD
-seppia serve <model> --ctx auto --hud
-```
+**4. Open `http://localhost:8003`** for the built-in chat page. While the model loads, the page shows how far it is.
 
-<p align="center"><img src="docs/assets/seppia-chat-ui.png" alt="seppia serve built-in Chat UI" width="100%"></p>
+Programs that speak the OpenAI or Anthropic API can use the same address, for example `http://localhost:8003/v1`.
 
-## KV Cache
-Supports `fp8`, `int8`, `seal4`, and `seal2` KV quantization with elastic CUDA VMM growth and L1/L2/L3 VRAM, pinned RAM, and NVMe prefix tiering. Fits oversized MoE checkpoints via `--vram-budget auto` and hybrid expert spill; see [SealKV](docs/sealkv.md) for 2 to 4 bit KV details.
+> **Careful:** the compose files open the port to your whole network and set no password. Add `--api-key=...` to the command if others can reach the machine.
 
-```bash
-# Elastic CUDA VMM with 2-bit SealKV and L2/L3 RAM + NVMe prefix caching
-seppia serve <model> --quant kv=seal2 --kv-grow on --kv-host-budget 8gb --kv-disk auto --kv-disk-budget 32gb
-# Full-VRAM auto budget with FP8 KV cache
-seppia serve <model> --quant kv=fp8 --vram-budget auto --ctx auto
-# Tight 12 GiB VRAM cap with hybrid MoE expert spill and 4-bit SealKV
-seppia serve <model> --vram-budget 12gb --spill-mode hybrid --quant kv=seal4 --ctx auto
-```
+## Documents
 
-## Batching
-Continuous batching up to `--max-batch 64` with multi-slot speculative decoding and chunked prefill paced by `--itl-target-ms`. Isolate prefix caches per caller with `--cache-isolation tenant` or disable cross-request sharing with `off`.
+| Document | What is in it |
+|---|---|
+| [Model guide](docs/v100/MODELS.md) | files to download, how to start each model, what the settings mean, which model to pick |
+| [Measurements](docs/v100/MEASUREMENTS.md) | speed, quality and pictures for each model, and how they were measured |
+| [How to build](docs/v100/BUILD.md) | with and without Docker, tests, common problems |
+| [Technical overview](docs/v100/TECHNICAL.md) | what the V100 lacks, what was changed, how to add the next kernel or model |
+| [Command reference](docs/CLI.md) | every option of the engine (from seppia) |
 
-```bash
-# High-throughput multi-slot speculative batching
-seppia serve <model> --max-batch 16 --multi-slot-spec on --itl-target-ms 50
-# Multi-tenant isolation with automatic batch sizing
-seppia serve <model> --max-batch auto --cache-isolation tenant
-```
+## Good to know
 
-## Quickstart
-```bash
-curl -fsSL https://raw.githubusercontent.com/sfumato-ai/seppia/main/install.sh | sh
-seppia serve <model-path-or-hf-repo> --ctx auto
-```
-
-## Build
-Requires CMake 3.28+, Ninja, C++20, and CUDA 12.4+; `sm_120a` needs CUDA 12.8+ and L2 hints need 13.4+:
-```bash
-git clone https://github.com/sfumato-ai/seppia.git && cd seppia
-cmake --preset sm89 && cmake --build --preset sm89 -j   # presets: sm86, sm89, sm120, dev
-cmake --workflow --preset cpu-tests
-```
-Docs: [CLI](docs/CLI.md) · [Design](DESIGN.md) · [Modules](docs/MODULES.md) · [SealKV](docs/sealkv.md) · [Perf](docs/PERF_ENGINEERING.md) · [Style](docs/CODING_STYLE.md)
+- **One model at a time.** Each one uses the whole card. With several V100s you can run one model on each ([how](docs/v100/MODELS.md#two-cards)). One model spread over several V100s does not work.
+- **The first start is the slowest,** because the files come from the disk. A fast SSD helps a lot.
+- **Long texts take time with the very large models.** NemoChonk-Flash needs at least 16 seconds for any new text above about 860 tokens.
+- **Only the six models above were tried.** seppia knows others (Qwen3.6, Muse Glimmer, Inkling-2), but nobody has checked them on a V100 yet.
+- **Young software.** seppia calls itself beta, and this is a changed copy of it.
 
 ## License
-Licensed by **ScrapeGraphAI Inc.** under **[BUSL-1.1](LICENSE)**, converting to Apache-2.0 after 4 years; free under **$1M** revenue/funding. Commercial licenses at `>= $1M` or for hosted APIs: [enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com) · [Book a call](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CLA.md](CLA.md).
+
+seppia is published under the **Business Source License 1.1**, and so is this copy: see [LICENSE](LICENSE). In short, and without replacing the license text:
+
+- Testing and other non-production use is free for everyone.
+- Production use is free for personal and non-commercial purposes, for non-commercial research at universities and non-profits, and for people and companies whose revenue, funding and budget are each under 1 million US dollars, counted together with affiliated companies.
+- Others need a commercial license from ScrapeGraphAI Inc. So does running it for a third party above that limit, or offering it as a hosted model service that competes with theirs.
+- On 2030-12-07 at the latest, this version becomes Apache 2.0.
+
+Copyright of the original work: ScrapeGraphAI Inc. (d/b/a Sfumato AI). "seppia" is their name; it is used here only to say what this project is based on. The models have licenses of their own.
+
+Based on seppia v0.8.5, commit [`3a77db58`](https://github.com/sfumato-ai/seppia/commit/3a77db58c7249f3f68fb41b94ffa66796f7ff283). The changes are listed in the [technical overview](docs/v100/TECHNICAL.md).

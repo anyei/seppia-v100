@@ -520,6 +520,7 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_CHECKPOINT_SLOTS` | `--checkpoint-slots` | `auto` | Recurrent checkpoint limit (`auto` or `0..32`) |
 | `SEPPIA_CACHE_ISOLATION` | `--cache-isolation` | `global` | KV prefix cache isolation mode: `global`, `tenant`, or `off` |
 | `SEPPIA_ITL_TARGET_MS` | `--itl-target-ms` | `0` (auto 100ms) | Target inter-token latency in ms for chunked prefill (`>= 0`; `0` = auto 100ms) |
+| `SEPPIA_KEEP_EXPERTS` | — | unset | Path of a file in a RAM file system (tmpfs) where the prepared experts are kept, so that the next start is quick. Models with experts in RAM only: NemoChonk with MXFP4 experts, DeepSeek |
 | `SEPPIA_PRUNED_UNEMBED` | — | on for `sm_80+`, else off | Boolean; enable (`1`) or disable (`0`) exact Tensor Core pruned unembedding (emulated and slow below `sm_80`) |
 | `SEPPIA_L2_HINTS` | — | GPU default | Override L2 cache hint policy: `off` or `evict_first` (requires CUDA 13.4+ build/runtime, driver 12.4+, `sm_80+`) |
 | `SEPPIA_PDL` | — | GPU default | Override Programmatic Dependent Launch: `off` or `on` (requires `sm_90+`) |
