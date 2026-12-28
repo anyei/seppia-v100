@@ -40,7 +40,7 @@ These large models are made of many small parts called *experts*. For each word,
 **1. Build the image.** This compiles the engine. It takes one to two hours and up to 50 GB of RAM, but only once.
 
 ```bash
-git clone https://github.com/anyei/seppia-v100.git
+git clone -b v100 https://github.com/anyei/seppia-v100.git
 cd seppia-v100
 docker build -f deploy/v100/Dockerfile -t seppia-v100 .
 ```
