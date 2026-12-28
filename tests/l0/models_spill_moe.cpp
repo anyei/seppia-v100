@@ -902,11 +902,10 @@ void test_abort_recover_and_inflight_teardown(GpuCtx& ctx) {
     }
 }
 
-void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
+void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx, const int k_experts, int banks) {
     constexpr int k_layers = 4;
     constexpr int k_hidden = 256;
     constexpr int k_inter = 128;
-    constexpr int k_experts = 16;
     constexpr int k_top_k = 4;
     constexpr int k_vram_slots = 6;
 
@@ -933,6 +932,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
     SpillMoeConfig cfg{};
     cfg.device_id = 0;
     cfg.max_decode_rows = 32;
+    cfg.prefill_banks = banks;
     cfg.policy.admit_uses = 1;
     cfg.policy.admit_margin = 0;
     for (int l = 0; l < k_layers; ++l) {
@@ -1041,9 +1041,9 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
         const int pass_span = (ci_case == 1) ? (2 * k_chunk) : req_span;
         int done = 0;
         while (done < total_tokens) {
-            if (done > 0) guard.prefetch_pass_start(ctx.stream.get());
             const int pass_toks = std::min(pass_span, total_tokens - done);
             const int num_chunks = math::ceil_div(pass_toks, k_chunk);
+            guard.prefetch_pass_start(num_chunks, ctx.stream.get());
             for (int l = 0; l < k_layers; ++l) {
                 const nn::MoE moe_sp{spill->layer_gpu_view(l), nullptr, nullptr, &ctx.facts,
                                      &ctx.paths, shape};
@@ -1188,6 +1188,21 @@ void test_vision_vram_guard_spill_borrow_and_raii_restore(GpuCtx& ctx) {
     }
     SEPPIA_TEST_EQ(spill->lent_bytes(), initial_lent);
     SEPPIA_TEST_EQ(spill->live_slots(0), initial_live);
+    {
+        // No limit of the user's, but the ledger keeps a floor: free memory below it does not count, 8 MiB above it are not enough for 16.
+        const auto info = cuda::try_device_vram_info();
+        SEPPIA_TEST_CHECK(info.has_value());
+        int device = -1;
+        CUDA_CHECK(cudaGetDevice(&device));
+        admission::Ledger::Budget budget(
+            cuda::memory_ledger(), {{{gpu::ResourceKind::device, device}, info->free_bytes - (std::size_t{8} << 20), {}}});
+        VisionVramReclaimContext vctx{};
+        vctx.stream = ctx.stream.get();
+        vctx.spill_moe = spill.get();
+        VisionVramGuard guard = VisionVramGuard::acquire(vctx, std::size_t{16} << 20);
+        SEPPIA_TEST_CHECK(guard.borrowed_spill());
+    }
+    SEPPIA_TEST_EQ(spill->live_slots(0), initial_live);
     for (bool unknown : {false, true}) {
         VisionVramReclaimContext vctx{};
         vctx.stream = ctx.stream.get();
@@ -1319,6 +1334,117 @@ void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
     SEPPIA_TEST_CHECK(rel_l2_err(f_ref, f_stg) < 1e-4);
 }
 
+// Many tokens at once: whatever the share of card and CPUs, the results are the exact ones up to bf16 rounding, the same
+// share gives the same bits, and windows for single steps work afterwards.
+void test_spans(GpuCtx& ctx) {
+    SyntheticTwoLayerMoe syn(ctx.stream.get(), 512, 256, 24, 4, 5);
+    for (kernels::Expert& e : syn.host_views) e.gate_up = kernels::GateUpLayout::split;
+    syn.shape.swiglu_limit = 10.0f;
+    SpillMoeConfig cfg = syn.make_config(false);
+    for (SpillMoeLayerDesc& d : cfg.layers) d.is_host_unpinned = true;
+    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    if (!kernels::moe::wgemm_mx_sm70_supported(syn.host_views[0], pol, syn.shape)) return;
+    auto spill = SpillMoe::create(cfg, ctx.facts, ctx.stream.get());
+    constexpr int max_rows = 700;
+    spill->prepare_spans(max_rows, ctx.stream.get());
+    SEPPIA_TEST_EQ(spill->max_span_rows(), max_rows);
+    const auto hidden = static_cast<std::size_t>(syn.hidden), inter = static_cast<std::size_t>(syn.inter);
+
+    std::mt19937 rng(77);
+    std::vector<uint16_t> x(max_rows * hidden);
+    std::normal_distribution<float> nd(0.0f, 0.02f);
+    for (uint16_t& v : x) v = f32_to_bf16_bits(nd(rng));
+    std::vector<int32_t> ids;
+    std::vector<float> wts;
+    for (int r = 0; r < max_rows; ++r) {
+        for (int k = 0; k < syn.top_k; ++k) {
+            const double u = (rng() % 1000) / 1000.0;
+            ids.push_back(r % 50 == 7 && k == 2 ? -1 : 23 - static_cast<int32_t>(u * u * 23.99));
+            wts.push_back(0.1f + static_cast<float>(rng() % 100) / 200.0f);
+        }
+    }
+    cuda::DeviceBuffer d_x(x.size() * 2u), d_ids(ids.size() * 4u), d_wts(wts.size() * 4u), d_out(x.size() * 2u);
+    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), x.data(), x.size() * 2u, cudaMemcpyHostToDevice, ctx.stream.get()));
+    CUDA_CHECK(cudaMemcpyAsync(d_ids.data(), ids.data(), ids.size() * 4u, cudaMemcpyHostToDevice, ctx.stream.get()));
+    CUDA_CHECK(cudaMemcpyAsync(d_wts.data(), wts.data(), wts.size() * 4u, cudaMemcpyHostToDevice, ctx.stream.get()));
+    cuda::sync_setup(ctx.stream.get());
+    const auto go = [&](int layer, int rows, int copies) {
+        spill->set_span_copies(copies);
+        CUDA_CHECK(cudaMemsetAsync(d_out.data(), 0xFF, x.size() * 2u, ctx.stream.get()));
+        spill->run_span({layer, rows, static_cast<const uint16_t*>(d_x.data()), static_cast<const int32_t*>(d_ids.data()),
+                         static_cast<const float*>(d_wts.data()), static_cast<uint16_t*>(d_out.data())}, pol, ctx.stream.get());
+        std::vector<uint16_t> out(static_cast<std::size_t>(rows) * hidden);
+        CUDA_CHECK(cudaMemcpyAsync(out.data(), d_out.data(), out.size() * 2u, cudaMemcpyDeviceToHost, ctx.stream.get()));
+        cuda::sync_download(ctx.stream.get());
+        return out;
+    };
+    const auto decode = [](const uint8_t* m, std::size_t rows, std::size_t cols) {
+        constexpr double k[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+        std::vector<double> w(rows * cols);
+        for (std::size_t i = 0; i < w.size(); ++i) {
+            const uint8_t* const b = m + i / 32u * 17u;
+            const int code = i % 32u < 16u ? b[1 + i % 16u] & 15 : b[1 + i % 16u] >> 4;
+            w[i] = std::ldexp((code & 8) != 0 ? -k[code & 7] : k[code & 7], b[0] - 127);
+        }
+        return w;
+    };
+    for (const int layer : {0, 1}) {
+        const auto l = static_cast<std::size_t>(layer);
+        const auto w13 = decode(reinterpret_cast<const uint8_t*>(syn.host_w13[l].data()), 24u * 2u * inter, hidden);
+        const auto w2 = decode(reinterpret_cast<const uint8_t*>(syn.host_w2[l].data()), 24u * hidden, inter);
+        constexpr int check = 60;
+        std::vector<float> ref(check * hidden, 0.0f);
+        for (int r = 0; r < check; ++r) {
+            std::vector<double> sum(hidden, 0.0), a(inter);
+            for (int k = 0; k < syn.top_k; ++k) {
+                const auto p = static_cast<std::size_t>(r * syn.top_k + k);
+                if (ids[p] < 0) continue;
+                const double* const g = w13.data() + static_cast<std::size_t>(ids[p]) * 2u * inter * hidden;
+                const double* const d = w2.data() + static_cast<std::size_t>(ids[p]) * inter * hidden;
+                for (std::size_t i = 0; i < inter; ++i) {
+                    double gate = 0.0, up = 0.0;
+                    for (std::size_t c = 0; c < hidden; ++c) {
+                        const double v = bf16_bits_to_f32(x[static_cast<std::size_t>(r) * hidden + c]);
+                        gate += g[i * hidden + c] * v;
+                        up += g[(inter + i) * hidden + c] * v;
+                    }
+                    gate = std::min(gate, 10.0);
+                    a[i] = gate / (1.0 + std::exp(-gate)) * std::clamp(up, -10.0, 10.0);
+                }
+                for (std::size_t c = 0; c < hidden; ++c) {
+                    double y = 0.0;
+                    for (std::size_t i = 0; i < inter; ++i) y += d[c * inter + i] * a[i];
+                    sum[c] += wts[p] * y;
+                }
+            }
+            for (std::size_t c = 0; c < hidden; ++c) ref[static_cast<std::size_t>(r) * hidden + c] = static_cast<float>(sum[c]);
+        }
+        for (const int copies : {0, 1, 6, 100, -1}) {
+            const auto out = go(layer, max_rows, copies);
+            const SpillSpanReport rep = spill->span_report();
+            SEPPIA_TEST_EQ(rep.hit_pairs + rep.copied_pairs + rep.cpu_pairs, static_cast<int>(std::ranges::count_if(ids, [](int32_t e) { return e >= 0; })));
+            if (copies == 0) SEPPIA_TEST_EQ(rep.copied_experts, 0);
+            if (copies == 6) SEPPIA_TEST_EQ(rep.copied_experts, 6);
+            std::vector<float> got(ref.size());
+            for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_bits_to_f32(out[i]);
+            const double err = rel_l2_err(got, ref);
+            std::printf("  layer %d, copies %d: pairs %d cached, %d copied (%d experts), %d by the CPUs; error %.2e\n", layer, copies,
+                        rep.hit_pairs, rep.copied_pairs, rep.copied_experts, rep.cpu_pairs, err);
+            SEPPIA_TEST_CHECK(err < 5e-3);
+            SEPPIA_TEST_CHECK(go(layer, max_rows, copies) == out);
+            // All on the CPUs but the cached ones: a shorter span has the same bits.
+            if (copies == 0 && rep.hit_pairs < rep.cpu_pairs) {
+                const auto part = go(layer, 65, 0);
+                SEPPIA_TEST_CHECK(std::equal(part.begin(), part.end(), out.begin()));
+            }
+        }
+    }
+    spill->begin_window(ctx.stream.get());
+    SEPPIA_TEST_THROWS(go(0, 10, 0), std::exception);
+    spill->recover(ctx.stream.get());
+    (void)go(0, 10, 3);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1333,10 +1459,13 @@ int main(int argc, char** argv) {
     }
     return seppia::test::run("models_spill_moe", [fast] {
         GpuCtx ctx;
+        test_spans(ctx);
         test_hybrid_vs_resident_parity_and_graph_replay(ctx, fast);
         test_pinned_ring_wraparound_and_2hit_promotion(ctx);
         test_prefill_crossover_staged_parity_and_pe128(ctx);
-        test_multichunk_span_prefill_parity_and_coalescing(ctx);
+        test_multichunk_span_prefill_parity_and_coalescing(ctx, 16, 2);
+        // Seven waves of missing experts, every second piece backwards.
+        for (const int banks : {2, 4, 8}) test_multichunk_span_prefill_parity_and_coalescing(ctx, 300, banks);
         test_protected_spill_fill(ctx);
         test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(ctx);
         test_abort_recover_and_inflight_teardown(ctx);

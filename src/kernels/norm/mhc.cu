@@ -10,113 +10,107 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::kernels::norm::mhc {
 namespace {
 
 constexpr int k_max_hc = 4;
-constexpr int k_mix_threads = 256;
+constexpr int k_mix_threads = 128;
 constexpr int k_vec_threads = 256;
 
+__host__ __device__ constexpr int mix_rows(int hc_count) noexcept { return 2 * hc_count + hc_count * hc_count; }
+
+// A token's work is cut into fixed parts: for every row of the mixing matrix, and for the token's sum of squares (the row after the
+// last), one part per copy of the hidden state. A block takes one part or many; the sum of a part does not depend on that.
+template <class W>
 __global__ void __launch_bounds__(k_mix_threads)
-mhc_compute_mixes_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ fn,
-                         const float* __restrict__ alpha, const float* __restrict__ bias,
-                         float* __restrict__ pre_out, float* __restrict__ post_out,
-                         float* __restrict__ comb_out, int tokens, int flat_dim, int hc_count,
-                         int sinkhorn_iters, float rms_eps, float sinkhorn_eps) {
-    const int tok = static_cast<int>(blockIdx.x);
-    if (tok >= tokens) return;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int n_out = hc_count + hc_count + hc_count * hc_count;
-
-    __shared__ float sm_red[8];
-    __shared__ float sm_proj[24];
-
-    const __nv_bfloat16* x_row = x + static_cast<std::size_t>(tok) * static_cast<std::size_t>(flat_dim);
-    float sum_sq = 0.0f;
-    const int vec_n = flat_dim >> 3;
-    const auto* x4 = reinterpret_cast<const uint4*>(x_row);
-    for (int i = tid; i < vec_n; i += k_mix_threads) {
-        const uint4 v = x4[i];
-        float xf[8];
-        unpack_bf16x8(v, xf);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) sum_sq = fmaf(xf[j], xf[j], sum_sq);
-    }
-    const float tot_sq = block_reduce_sum_256(sum_sq, sm_red);
-    const float rsqrt_rms = rsqrtf(tot_sq / static_cast<float>(flat_dim) + rms_eps);
-
-    for (int o = 0; o < n_out; ++o) {
-        const auto* w4 = reinterpret_cast<const uint4*>(
-            fn + static_cast<std::size_t>(o) * static_cast<std::size_t>(flat_dim));
-        float dot = 0.0f;
+mhc_mix_parts_kernel(const __nv_bfloat16* __restrict__ x, const W* __restrict__ fn, float* __restrict__ parts, int total, int per_block,
+                     int parts_per_token, int hidden, int hc_count) {
+    __shared__ float sm_red[k_mix_threads / 32];
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int first = static_cast<int>(blockIdx.x) * per_block, vec_n = hidden >> 3;
+#pragma unroll 1
+    for (int u = first; u < min(total, first + per_block); ++u) {
+        const int tok = u / parts_per_token, k = u - tok * parts_per_token, row = k / hc_count, copy = k - row * hc_count;
+        const auto* x4 = reinterpret_cast<const uint4*>(x + (static_cast<std::size_t>(tok) * hc_count + copy) * hidden);
+        const auto* w4 = reinterpret_cast<const uint4*>(fn + (static_cast<std::size_t>(row) * hc_count + copy) * hidden);
+        const bool is_sq = row == mix_rows(hc_count);
+        float sum = 0.0f;
+#pragma unroll 1
         for (int i = tid; i < vec_n; i += k_mix_threads) {
-            const uint4 xv = x4[i];
-            const uint4 wv = w4[i];
-            float xf[8];
-            float wf[8];
-            unpack_bf16x8(xv, xf);
-            unpack_bf16x8(wv, wf);
+            float xf[8], wf[8];
+            unpack_bf16x8(__ldg(x4 + i), xf);
+            if (is_sq) {
 #pragma unroll
-            for (int j = 0; j < 8; ++j) dot = fmaf(xf[j], wf[j], dot);
+                for (int j = 0; j < 8; ++j) wf[j] = xf[j];
+            } else if constexpr (std::is_same_v<W, float>) {
+                *reinterpret_cast<uint4*>(wf) = __ldg(w4 + 2 * i);
+                *reinterpret_cast<uint4*>(wf + 4) = __ldg(w4 + 2 * i + 1);
+            } else {
+                unpack_bf16x8(__ldg(w4 + i), wf);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sum = fmaf(xf[j], wf[j], sum);
         }
-        const float sum = block_reduce_sum_256(dot, sm_red);
+        sum = warp_reduce_sum(sum);
+        if (lane == 0) sm_red[warp] = sum;
+        __syncthreads();
         if (tid == 0) {
-            const float a = alpha != nullptr ? alpha[o] : 1.0f;
-            const float b = bias != nullptr ? bias[o] : 0.0f;
-            sm_proj[o] = fmaf(sum * rsqrt_rms, a, b);
+            float all = sm_red[0];
+#pragma unroll
+            for (int w = 1; w < k_mix_threads / 32; ++w) all += sm_red[w];
+            parts[u] = all;
         }
         __syncthreads();
     }
+}
 
-    if (warp == 0) {
-        if (lane < hc_count) {
-            const float pre_v = sigmoid_f32(sm_proj[lane]) + sinkhorn_eps;
-            const float post_v = 2.0f * sigmoid_f32(sm_proj[hc_count + lane]);
-            pre_out[static_cast<std::size_t>(tok) * hc_count + lane] = pre_v;
-            post_out[static_cast<std::size_t>(tok) * hc_count + lane] = post_v;
-        }
-
-        const int mat_n = hc_count * hc_count;
-        const int r = lane / hc_count;
-        const int c = lane - r * hc_count;
-        float val = (lane < mat_n) ? sm_proj[2 * hc_count + lane] : 0.0f;
-
-        if (lane < mat_n) {
-            const unsigned active = (mat_n >= 32) ? 0xFFFFFFFFu : ((1u << mat_n) - 1u);
-            float rmax = val;
-            for (int j = 0; j < hc_count; ++j) {
-                const float peer = __shfl_sync(active, val, r * hc_count + j);
-                rmax = fmaxf(rmax, peer);
-            }
-            val = expf(val - rmax);
-            float rsum = 0.0f;
-            for (int j = 0; j < hc_count; ++j) {
-                rsum += __shfl_sync(active, val, r * hc_count + j);
-            }
-            val = (rsum > 0.0f ? (val / rsum) : 0.0f) + sinkhorn_eps;
-            float csum = 0.0f;
-            for (int i = 0; i < hc_count; ++i) {
-                csum += __shfl_sync(active, val, i * hc_count + c);
-            }
-            val = val / (csum + sinkhorn_eps);
-            for (int it = 1; it < sinkhorn_iters; ++it) {
-                float rs = 0.0f;
-                for (int j = 0; j < hc_count; ++j) {
-                    rs += __shfl_sync(active, val, r * hc_count + j);
-                }
-                val = val / (rs + sinkhorn_eps);
-                float cs = 0.0f;
-                for (int i = 0; i < hc_count; ++i) {
-                    cs += __shfl_sync(active, val, i * hc_count + c);
-                }
-                val = val / (cs + sinkhorn_eps);
-            }
-            comb_out[static_cast<std::size_t>(tok) * mat_n + lane] = val;
-        }
+__global__ void __launch_bounds__(32)
+mhc_finish_mixes_kernel(const float* __restrict__ parts, const float* __restrict__ alpha, const float* __restrict__ bias,
+                        float* __restrict__ pre_out, float* __restrict__ post_out, float* __restrict__ comb_out, int parts_per_token,
+                        int hidden, int hc_count, int sinkhorn_iters, float rms_eps, float sinkhorn_eps) {
+    const int tok = static_cast<int>(blockIdx.x), lane = static_cast<int>(threadIdx.x);
+    const float* const mine = parts + static_cast<std::size_t>(tok) * parts_per_token;
+    const auto row_sum = [&](int row) {
+        float v = 0.0f;
+        for (int k = 0; k < hc_count; ++k) v += __ldg(mine + row * hc_count + k);
+        return v;
+    };
+    const float rsqrt_rms = rsqrtf(row_sum(mix_rows(hc_count)) / static_cast<float>(hc_count * hidden) + rms_eps);
+    const auto proj = [&](int o) {
+        return fmaf(row_sum(o) * rsqrt_rms, alpha != nullptr ? alpha[o] : 1.0f, bias != nullptr ? bias[o] : 0.0f);
+    };
+    if (lane < hc_count) {
+        pre_out[static_cast<std::size_t>(tok) * hc_count + lane] = sigmoid_f32(proj(lane)) + sinkhorn_eps;
+        post_out[static_cast<std::size_t>(tok) * hc_count + lane] = 2.0f * sigmoid_f32(proj(hc_count + lane));
     }
+    const int mat_n = hc_count * hc_count;
+    if (lane >= mat_n) return;
+    const int r = lane / hc_count, c = lane - r * hc_count;
+    const unsigned active = (1u << mat_n) - 1u;
+    const auto over_row = [&](float v) {
+        float sum = 0.0f;
+        for (int j = 0; j < hc_count; ++j) sum += __shfl_sync(active, v, r * hc_count + j);
+        return sum;
+    };
+    const auto over_col = [&](float v) {
+        float sum = 0.0f;
+        for (int i = 0; i < hc_count; ++i) sum += __shfl_sync(active, v, i * hc_count + c);
+        return sum;
+    };
+    float val = proj(2 * hc_count + lane);
+    float rmax = val;
+    for (int j = 0; j < hc_count; ++j) rmax = fmaxf(rmax, __shfl_sync(active, val, r * hc_count + j));
+    val = expf(val - rmax);
+    const float rsum = over_row(val);
+    val = (rsum > 0.0f ? (val / rsum) : 0.0f) + sinkhorn_eps;
+    val = val / (over_col(val) + sinkhorn_eps);
+    for (int it = 1; it < sinkhorn_iters; ++it) {
+        val = val / (over_row(val) + sinkhorn_eps);
+        val = val / (over_col(val) + sinkhorn_eps);
+    }
+    comb_out[static_cast<std::size_t>(tok) * mat_n + lane] = val;
 }
 
 __global__ void __launch_bounds__(k_vec_threads)
@@ -219,9 +213,9 @@ mhc_mean_streams_kernel(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __re
 
 }  // namespace
 
-void compute_mixes(const void* x_bf16, int tokens, const void* hc_fn_bf16,
+void compute_mixes(const void* x_bf16, int tokens, const void* hc_fn,
                    const float* hc_alpha_f32, const float* hc_bias_f32, float* pre_out_f32,
-                   float* post_out_f32, float* comb_out_f32, const Params& params, Stream stream) {
+                   float* post_out_f32, float* comb_out_f32, float* scratch_f32, const Params& params, Stream stream) {
     SEPPIA_CHECK(tokens >= 0, "mhc::compute_mixes: negative tokens");
     if (tokens == 0) return;
     SEPPIA_CHECK(params.hc_count >= 1 && params.hc_count <= k_max_hc,
@@ -229,14 +223,22 @@ void compute_mixes(const void* x_bf16, int tokens, const void* hc_fn_bf16,
     SEPPIA_CHECK(params.hidden > 0 && (params.hidden % 8 == 0),
                  "mhc::compute_mixes: hidden must be a positive multiple of 8");
     SEPPIA_CHECK(params.sinkhorn_iters >= 1, "mhc::compute_mixes: sinkhorn_iters must be >= 1");
-    SEPPIA_CHECK(x_bf16 && hc_fn_bf16 && pre_out_f32 && post_out_f32 && comb_out_f32,
+    SEPPIA_CHECK(x_bf16 && hc_fn && pre_out_f32 && post_out_f32 && comb_out_f32 && scratch_f32,
                  "mhc::compute_mixes: null pointer");
 
-    const int flat_dim = params.hc_count * params.hidden;
-    mhc_compute_mixes_kernel<<<static_cast<unsigned>(tokens), k_mix_threads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x_bf16), static_cast<const __nv_bfloat16*>(hc_fn_bf16),
-        hc_alpha_f32, hc_bias_f32, pre_out_f32, post_out_f32, comb_out_f32, tokens, flat_dim,
-        params.hc_count, params.sinkhorn_iters, params.rms_eps, params.sinkhorn_eps);
+    // Few tokens: a part per block, so that the whole card works on them. Many: a block takes enough to be worth its launch.
+    const int per_token = static_cast<int>(mix_scratch_floats(1, params.hc_count)), total = tokens * per_token;
+    const int per_block = tokens <= 8 ? 1 : per_token / 4;
+    const auto launch = [&](const auto* fn) {
+        mhc_mix_parts_kernel<<<static_cast<unsigned>(math::ceil_div(total, per_block)), k_mix_threads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x_bf16), fn, scratch_f32, total, per_block, per_token, params.hidden, params.hc_count);
+    };
+    if (params.fn_is_f32) launch(static_cast<const float*>(hc_fn));
+    else launch(static_cast<const __nv_bfloat16*>(hc_fn));
+    CUDA_CHECK(cudaGetLastError());
+    mhc_finish_mixes_kernel<<<static_cast<unsigned>(tokens), 32, 0, stream>>>(
+        scratch_f32, hc_alpha_f32, hc_bias_f32, pre_out_f32, post_out_f32, comb_out_f32, per_token, params.hidden, params.hc_count,
+        params.sinkhorn_iters, params.rms_eps, params.sinkhorn_eps);
     CUDA_CHECK(cudaGetLastError());
 }
 

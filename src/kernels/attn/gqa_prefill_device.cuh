@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/attn/gqa_common.cuh"
+#include "kernels/common/sm70.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -151,7 +152,11 @@ __device__ __forceinline__ uint32_t gqa_fp8x2_to_bf16x2_scaled(uint32_t pair,
                                                                uint32_t sc_bf16x2) {
     const uint32_t b = fp8x::e4m3x2_to_bf16x2(pair);
     uint32_t r;
+#if SEPPIA_SM70_SHIMS
+    r = sm70::fma_bf16x2(b, sc_bf16x2, 0x80008000u);
+#else
     asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(b), "r"(sc_bf16x2), "r"(0x80008000u));
+#endif
     return r;
 }
 

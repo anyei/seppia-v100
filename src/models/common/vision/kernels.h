@@ -21,7 +21,7 @@ inline constexpr int k_pos_grid = 48;
 inline constexpr int k_mlp_dim = 4304;
 inline constexpr int k_mlp_dim_pad = 4352;
 inline constexpr int k_merged = 4608;
-inline constexpr int k_llm_hidden = 2048;
+inline constexpr int k_llm_hidden = 2048;  // default output width; the models give their own
 inline constexpr int k_rope_freqs = 18;
 inline constexpr int k_token_chunk = 2048;
 inline constexpr int k_merge_n_chunk = 1024;
@@ -170,7 +170,11 @@ void bias_residual_layernorm_fp8(const float* y_f32, const float* bias_f32, cons
 void qkv_post(const float* qkv_f32, const float* bias_f32, const float* x_scale,
               const float* w_scale, const float* inv_freq_f32, int rows, int cols, int token_base,
               int token_count, int seq_padded, uint16_t* q_bf16, uint16_t* k_bf16,
-              uint16_t* v_bf16, Stream stream);
+              uint16_t* v_bf16, Stream stream, bool f16_tiles = false);
+
+// Below sm_80 there are no bf16 tensor cores; there the f16 ones need q, k and v from qkv_post with f16_tiles, in vision::f16_tile_index order.
+bool wants_f16_tiles();
+void attention_f16_tiles(const uint16_t* q, const uint16_t* k, const uint16_t* v, int seq_valid, int seq_padded, uint16_t* out_bf16, Stream stream);
 
 void flash_attention(const uint16_t* q_bf16, const uint16_t* k_bf16, const uint16_t* v_bf16,
                      int seq_valid, int seq_padded, uint16_t* out_bf16, Stream stream);
@@ -200,7 +204,7 @@ void layer_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFo
                  const MlpScratch& ms, uint16_t* attn_bf16, const BlasScratch& blas, Stream stream);
 
 void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionFormat fmt,
-                   const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16,
+                   const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16, int out_hidden,
                    const BlasScratch& blas, Stream stream);
 
 }  // namespace seppia::models::vision_kernels

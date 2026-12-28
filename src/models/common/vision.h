@@ -82,6 +82,9 @@ class LayerStreamer {
     LayerStreamer(const LayerStreamer&) = delete;
     LayerStreamer& operator=(const LayerStreamer&) = delete;
 
+    // Waits for the copies that are under way, after an error or a cancel.
+    void drain() noexcept { (void)cudaStreamSynchronize(copy_stream_.get()); }
+
     [[nodiscard]] Lease begin_prologue_and_layer0(const WeightStorage& st, const StageBuffer& stage,
                                                   std::size_t pro_off, std::size_t pro_bytes,
                                                   std::size_t layers_off,

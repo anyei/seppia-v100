@@ -328,7 +328,7 @@ void MtpDrafter::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, i
     }
 
     bool next_q8 = false;
-    rt_.run_moe_block(c, lw.moe, post_x, h, nullptr, {}, false, nullptr, false, next_q8, nullptr);
+    rt_.run_moe_block(c, lw.moe, post_x, h, nullptr, {}, false, nullptr, false, false, next_q8, nullptr);
 }
 
 void MtpDrafter::emit_head(nn::Ctx& c, int rows, int step_idx,
@@ -458,7 +458,8 @@ void MtpDrafter::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* to
     nn::Tensor<__nv_bfloat16> h_cur{dev_h_cur_, rows, hidden};
     emit_input_proj(c, rows, tok_dev, {}, host_emb_dev, h_in, h_cur);
     emit_layer(c, h_cur, 0, 0, solo_pos_dev, batch_slots_dev, batch_rope_off_dev);
-    auto final_h = c.alloc<__nv_bfloat16>(rows, hidden);
+    // Dense models: the next draft step starts from the normed state too.
+    auto final_h = has_dense_ffn(rt_.config()) ? h_cur : c.alloc<__nv_bfloat16>(rows, hidden);
     if (!c.is_measuring()) {
         kernels::norm::rms_norm(h_cur.data, weights_->head_norm, rows, hidden,
                                 rt_.config().rms_norm_eps, final_h.data, c.stream);

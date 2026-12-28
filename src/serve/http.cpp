@@ -138,15 +138,6 @@ bool admin_path_needs_key(std::string_view path) noexcept {
     return path != "/admin" && path != "/hud";
 }
 
-ApiProtocol protocol_for_path(std::string_view path) noexcept {
-    if (path == "/v1/messages" || path == "/v1/messages/count_tokens") {
-        return ApiProtocol::anthropic_messages;
-    }
-    if (path == "/v1/responses") return ApiProtocol::openai_responses;
-    if (path == "/v1/completions") return ApiProtocol::legacy_completions;
-    return ApiProtocol::chat_completions;
-}
-
 bool hosts_collide(std::string_view a, std::string_view b) noexcept {
     auto norm = [](std::string_view s) {
         s = parse::trim_ascii(s);

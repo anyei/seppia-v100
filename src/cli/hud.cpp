@@ -527,7 +527,7 @@ struct LoadProgressHud::Impl {
             (raw_label.empty() || raw_label == "weights")
                 ? (default_label.empty() ? std::string(raw_label) : default_label)
                 : std::string(raw_label);
-        if (next_label != label || (next_total > 0) != (total > 0)) {
+        if (next_label != label || next_total != total || next_done < done) {
             stage_start = std::chrono::steady_clock::now();
         }
         done = next_done;
@@ -565,7 +565,7 @@ struct LoadProgressHud::Impl {
     }
 };
 
-LoadProgressHud::LoadProgressHud(bool enabled, std::string default_label) {
+LoadProgressHud::LoadProgressHud(bool enabled, std::string default_label, log::Sink also) {
     if (!enabled) return;
     impl_ = std::make_unique<Impl>();
     impl_->default_label = std::move(default_label);
@@ -573,8 +573,9 @@ LoadProgressHud::LoadProgressHud(bool enabled, std::string default_label) {
     impl_->color = has_colour();
 
     Impl* impl = impl_.get();
-    log::set_sink([impl](std::string_view word, std::string_view fields) {
+    log::set_sink([impl, also = std::move(also)](std::string_view word, std::string_view fields) {
         impl->note_progress(word, fields);
+        if (also) also(word, fields);
     });
     log::set_console_echo(false);
     perf::set_console_echo(false);

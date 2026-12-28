@@ -1,4 +1,5 @@
 #include "kernels/dense/s8tc_device.cuh"
+#include "kernels/dense/s8tc_sm70.h"
 
 #include "kernels/common/convert.cuh"
 #include "kernels/common/dispatch.cuh"
@@ -530,15 +531,26 @@ void launch_s8tc_q6k_topk_stage1(const uint8_t* w_tiles, int cols, int valid_voc
                                  int top_k, int n_blocks, const int32_t* q8_qs,
                                  const float2* q8_ds, float* stage_vals, int32_t* stage_ids,
                                  bool use_l2, Stream stream) {
-    if (top_k == 1) {
-        launch_s8tc_argmax_bt<1>(w_tiles, cols, valid_vocab, m, n_blocks, q8_qs, q8_ds, stage_vals,
-                                 stage_ids, use_l2, stream);
-    } else if (top_k <= 32) {
-        launch_s8tc_topk_cfg<1, 32>(w_tiles, cols, valid_vocab, m, top_k, n_blocks, q8_qs, q8_ds,
-                                    stage_vals, stage_ids, use_l2, stream);
-    } else {
-        launch_s8tc_topk_cfg<1, 64>(w_tiles, cols, valid_vocab, m, top_k, n_blocks, q8_qs, q8_ds,
-                                    stage_vals, stage_ids, use_l2, stream);
+    if (top_k == 1 ? s8tc_sm70_q6k_argmax(w_tiles, cols, valid_vocab, m, n_blocks, q8_qs, q8_ds, stage_vals, stage_ids, stream)
+                   : s8tc_sm70_q6k_topk_bf16(w_tiles, cols, valid_vocab, m, top_k, n_blocks, q8_qs, q8_ds, stage_vals,
+                                             stage_ids, stream)) {
+        return;
+    }
+    // The kernels below hold 8 tokens. More arrive only if the V100 kernel above was expected and refused the shape.
+    const int nblk = cols >> 5;
+    for (int t = 0; t < m; t += 8) {
+        const int tokens = m - t < 8 ? m - t : 8;
+        const auto* qs = q8_qs + static_cast<std::size_t>(t) * nblk * 8;
+        const auto* ds = q8_ds + static_cast<std::size_t>(t) * nblk;
+        auto* vals = stage_vals + static_cast<std::size_t>(t) * n_blocks * top_k;
+        auto* ids = stage_ids + static_cast<std::size_t>(t) * n_blocks * top_k;
+        if (top_k == 1) {
+            launch_s8tc_argmax_bt<1>(w_tiles, cols, valid_vocab, tokens, n_blocks, qs, ds, vals, ids, use_l2, stream);
+        } else if (top_k <= 32) {
+            launch_s8tc_topk_cfg<1, 32>(w_tiles, cols, valid_vocab, tokens, top_k, n_blocks, qs, ds, vals, ids, use_l2, stream);
+        } else {
+            launch_s8tc_topk_cfg<1, 64>(w_tiles, cols, valid_vocab, tokens, top_k, n_blocks, qs, ds, vals, ids, use_l2, stream);
+        }
     }
 }
 

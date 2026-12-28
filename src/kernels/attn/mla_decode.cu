@@ -1,5 +1,6 @@
 #include "kernels/attn/mla.h"
 #include "kernels/attn/mla_common.cuh"
+#include "kernels/attn/mla_prefill_sm70.h"
 
 #include "core/check.h"
 #include "core/cuda_check.h"
@@ -684,13 +685,18 @@ void launch_dual_branch(const DualBranchArgs& args, const YarnCoeff& yc, float s
 
 std::size_t dual_branch_decode_scratch_bytes(int batch, int q_heads) noexcept {
     if (batch <= 0 || q_heads <= 0) return 0;
+    const std::size_t sm70 = dual_branch_split_sm70_bytes(batch, q_heads);
     const int splits = dual_branch_decode_max_splits(batch);
-    if (splits <= 1) return 256;
+    if (splits <= 1) return std::max(math::align_up(sm70, std::size_t{256}), std::size_t{256});
     const std::size_t items = static_cast<std::size_t>(batch) * static_cast<std::size_t>(q_heads) *
                               static_cast<std::size_t>(splits);
     const std::size_t o_bytes = items * static_cast<std::size_t>(k_latent_dim) * sizeof(float);
     const std::size_t ml_bytes = items * sizeof(float2);
-    return math::align_up(o_bytes + ml_bytes, std::size_t{256});
+    return math::align_up(std::max(o_bytes + ml_bytes, sm70), std::size_t{256});
+}
+
+int dual_branch_split_tokens() noexcept {
+    return dual_branch_split_sm70_bytes(k_split_sm70_max_tokens, 1) > 0 ? k_split_sm70_max_tokens : 1;
 }
 
 void dual_branch_decode(const DualBranchArgs& args, Stream stream) {
@@ -705,6 +711,7 @@ void dual_branch_decode(const DualBranchArgs& args, Stream stream) {
     const float sm_scale =
         args.softmax_scale > 0.0f ? args.softmax_scale : (1.0f / std::sqrt(static_cast<float>(args.head_dim)));
     const YarnCoeff yc = make_yarn_coeff(args.rope);
+    if (launch_dual_branch_split_sm70(args, yc, sm_scale, stream)) return;
     const bool split = (args.precision == PrecisionMode::fp16_split);
     if (split) {
         if (args.kv_format == LatentKvFormat::fp16) {

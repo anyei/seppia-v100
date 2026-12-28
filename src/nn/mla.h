@@ -4,6 +4,7 @@
 #include "kernels/attn/sparse_indexer.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/grouped_proj.h"
+#include "kernels/rope/rope.h"
 #include "nn/ctx.h"
 #include "nn/tensor.h"
 #include "seppia/gpu_facts.h"
@@ -89,5 +90,12 @@ struct DualLatentAttention {
 };
 static_assert(std::is_trivially_copyable_v<DualLatentAttention>);
 static_assert(!std::is_polymorphic_v<DualLatentAttention>);
+
+// The rotary parameters forward uses.
+kernels::rope::Params window_rope_params(const kernels::attn::mla::RopeSpec& rope, int head_dim) noexcept;
+
+// Normed latents to their places in the window ring, as forward does it; the latents are rotated in place.
+void store_window_rows(Ctx& c, Tensor<__nv_bfloat16> kv_lat, const kernels::attn::mla::RopeSpec& rope, int head_dim,
+                       int rope_dim, int pos_base, const DualLatentCacheView& cache);
 
 }  // namespace seppia::nn

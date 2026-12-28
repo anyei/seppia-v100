@@ -1332,6 +1332,7 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
                        static_cast<uint16_t>(k_vram_slots));
         SEPPIA_TEST_EQ(ecs_before.layer_residency[0].total_slots,
                        static_cast<uint16_t>(k_experts));
+        spill->begin_window(ctx.stream.get());  // left open, as after a drafter's step: must not wait forever
         spill->fence_lending();
         const std::size_t lent_bytes = spill->set_kv_lend_bytes(16 * k_mib, ctx.stream.get());
         SEPPIA_TEST_CHECK(lent_bytes > 0);

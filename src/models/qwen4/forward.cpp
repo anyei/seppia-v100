@@ -1614,7 +1614,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
             }
             xn = xn_buf;
         }
-        if (cfg_.facts.cc_major >= 8 && merged_or_no_inj &&
+        if (cfg_.facts.cc_major >= 7 && merged_or_no_inj &&
             kernels::dense::supports_small_gemm_gated_mix(down_w, hc.up, tokens, hc_lowrank,
                                                           tail_rows, hc_count, hidden)) {
             const bool emit_mix_q8 = emit_x_q8 && tokens <= kernels::dense::k_max_batch_decode_m;
@@ -2051,6 +2051,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                      .out = row_ptr(core_out.data, sl.offset, val_dim),
                      .tokens = sl.tokens,
                      .sms = cfg_.facts.sms,
+                     .cc = cfg_.facts.cc_major * 10 + cfg_.facts.cc_minor,
                      .workspace = wy_buf.data,
                      .workspace_bytes = wy_bytes},
                     c.stream);
@@ -4189,6 +4190,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     const std::size_t need_prefill_scratch =
         std::max(measure_prefill_scratch_bytes(std::min(total, eff_chunk_cap)), std::size_t{4096});
     if (state_->prefill_scratch.capacity_bytes() < need_prefill_scratch) {
+        state_->prefill_scratch.release();  // first: begin_prefill made room for the difference only
         state_->prefill_scratch.resize(need_prefill_scratch);
     }
     int prefetched_slot = -1;
@@ -4399,6 +4401,7 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
     const std::size_t need_prefill_scratch =
         std::max(measure_prefill_scratch_bytes(total_tokens), std::size_t{4096});
     if (state_->prefill_scratch.capacity_bytes() < need_prefill_scratch) {
+        state_->prefill_scratch.release();
         state_->prefill_scratch.resize(need_prefill_scratch);
     }
 

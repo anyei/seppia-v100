@@ -882,7 +882,7 @@ __device__ __forceinline__ void select_single_cta_512_sampled(
                           smem.warp_buf, smem.meta, tid, warp, lane);
 }
 
-void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int grid_blocks, int sms,
+void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int grid_blocks, int cc, int sms,
                              float* scores, char* fused_aux_base, cudaStream_t stream);
 #ifdef SEPPIA_HAS_SM120A
 void launch_qsa_prefill_u16_120a(const QsaIndexSelect& args, int max_blocks, int grid_blocks,

@@ -5,12 +5,15 @@
 #include "kernels/norm/norm.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/dspark.h"
+#include "models/deepseek/load.h"
 #include "models/deepseek/state.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <string_view>
 #include <vector>
 
@@ -41,37 +44,65 @@ void test_markov_conf_and_gumbel(GpuContext& ctx, bool fast) {
     DeviceArray<uint16_t> w2_dev(w2);
     DeviceArray<uint16_t> feat_dev(static_cast<std::size_t>(rank));
 
-    dk::markov_adjust_logits(logits_dev.get(), prev_dev.get(),
-                             reinterpret_cast<const __nv_bfloat16*>(w1_dev.get()),
-                             reinterpret_cast<const __nv_bfloat16*>(w2_dev.get()), vocab, rank,
-                             reinterpret_cast<__nv_bfloat16*>(feat_dev.get()), ctx.stream.get());
+    DeviceArray<uint8_t> best_dev(dk::pick_scratch_bytes(vocab));
+    DeviceArray<int32_t> tok_dev(1u);
+    const auto pick = [&](float* l, const int32_t* prev, float temperature) {
+        dk::markov_pick(l, prev, reinterpret_cast<const __nv_bfloat16*>(w1_dev.get()), reinterpret_cast<const __nv_bfloat16*>(w2_dev.get()),
+                        vocab, rank, reinterpret_cast<__nv_bfloat16*>(feat_dev.get()), temperature, 9999ULL, 10,
+                        reinterpret_cast<float2*>(best_dev.get()), tok_dev.get(), ctx.stream.get());
+        ctx.sync();
+    };
+    pick(logits_dev.get(), prev_dev.get(), 0.8f);
     ctx.sync();
     const auto got_logits = logits_dev.download();
     double max_m_err = 0.0;
     for (int v = 0; v < std::min(vocab, 64); ++v) {
         double dot = 0.0;
         for (int r = 0; r < rank; ++r) {
-            dot += static_cast<double>(bf16_to_f32(w1[static_cast<std::size_t>(v) * rank + r])) *
-                   static_cast<double>(bf16_to_f32(w2[static_cast<std::size_t>(prev_tok) * rank + r]));
+            dot += static_cast<double>(bf16_to_f32(w2[static_cast<std::size_t>(v) * rank + r])) *
+                   static_cast<double>(bf16_to_f32(w1[static_cast<std::size_t>(prev_tok) * rank + r]));
         }
         max_m_err = std::max(max_m_err, std::abs(static_cast<double>(got_logits[static_cast<std::size_t>(v)]) -
                                                  (static_cast<double>(logits[static_cast<std::size_t>(v)]) + dot)));
     }
     SEPPIA_TEST_CHECK(max_m_err < 1e-3);
 
+    {   // Greedy: the same logits, and the first of the best words. Two equal ones in different blocks, a NaN in between.
+        std::vector<float> l2 = logits;
+        l2[5] = std::numeric_limits<float>::quiet_NaN();
+        DeviceArray<float> l2_dev(l2);
+        pick(l2_dev.get(), prev_dev.get(), 0.0f);
+        const auto got2 = l2_dev.download();
+        int want = 0;
+        for (int v = 1; v < vocab; ++v) {
+            if (v != 5) SEPPIA_TEST_CHECK(got2[static_cast<std::size_t>(v)] == got_logits[static_cast<std::size_t>(v)]);
+            if (v != 5 && got_logits[static_cast<std::size_t>(v)] > got_logits[static_cast<std::size_t>(want)]) want = v;
+        }
+        SEPPIA_TEST_EQ(tok_dev.download()[0], want);
+
+        std::vector<float> flat(static_cast<std::size_t>(vocab), -1.0f);
+        std::vector<uint16_t> none(static_cast<std::size_t>(rank), 0);
+        for (const int v : {300, 301, 700, vocab - 1}) flat[static_cast<std::size_t>(v)] = 2.0f;
+        DeviceArray<float> flat_dev(flat);
+        DeviceArray<int32_t> outside(std::vector<int32_t>{-1});  // no such word: a feature of zeros
+        pick(flat_dev.get(), outside.get(), 0.0f);
+        SEPPIA_TEST_EQ(tok_dev.download()[0], 300);
+        SEPPIA_TEST_CHECK(feat_dev.download() == none);
+    }
+
     std::vector<uint16_t> hcout_pre(static_cast<std::size_t>(n_out) * hidden);
     for (auto& v : hcout_pre) v = f32_to_bf16(static_cast<float>(rng.normal() * 3.5));
     std::vector<uint16_t> mfeat(static_cast<std::size_t>(n_out) * rank);
     for (auto& v : mfeat) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.2));
-    std::vector<uint16_t> conf_w(static_cast<std::size_t>(hidden + rank));
-    for (auto& v : conf_w) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.08));
+    std::vector<float> conf_w(static_cast<std::size_t>(hidden + rank));
+    for (auto& v : conf_w) v = static_cast<float>(rng.normal() * 0.08);
     std::vector<float> norm_w(static_cast<std::size_t>(hidden), 1.0f);
 
     DeviceArray<uint16_t> hpre_dev(hcout_pre);
     DeviceArray<uint16_t> hpost_dev(static_cast<std::size_t>(n_out) * hidden);
     DeviceArray<float> norm_w_dev(norm_w);
     DeviceArray<uint16_t> mfeat_dev(mfeat);
-    DeviceArray<uint16_t> conf_w_dev(conf_w);
+    DeviceArray<float> conf_w_dev(conf_w);
     DeviceArray<float> conf_pre_dev(static_cast<std::size_t>(n_out));
     DeviceArray<float> conf_post_dev(static_cast<std::size_t>(n_out));
 
@@ -80,11 +111,11 @@ void test_markov_conf_and_gumbel(GpuContext& ctx, bool fast) {
                             reinterpret_cast<__nv_bfloat16*>(hpost_dev.get()), ctx.stream.get());
     dk::eval_conf_pre_norm(reinterpret_cast<const __nv_bfloat16*>(hpre_dev.get()),
                            reinterpret_cast<const __nv_bfloat16*>(mfeat_dev.get()),
-                           reinterpret_cast<const __nv_bfloat16*>(conf_w_dev.get()), hidden, rank,
+                           conf_w_dev.get(), hidden, rank,
                            n_out, conf_pre_dev.get(), ctx.stream.get());
     dk::eval_conf_pre_norm(reinterpret_cast<const __nv_bfloat16*>(hpost_dev.get()),
                            reinterpret_cast<const __nv_bfloat16*>(mfeat_dev.get()),
-                           reinterpret_cast<const __nv_bfloat16*>(conf_w_dev.get()), hidden, rank,
+                           conf_w_dev.get(), hidden, rank,
                            n_out, conf_post_dev.get(), ctx.stream.get());
     ctx.sync();
 
@@ -95,11 +126,11 @@ void test_markov_conf_and_gumbel(GpuContext& ctx, bool fast) {
         double dot = 0.0;
         for (int d = 0; d < hidden; ++d) {
             dot += static_cast<double>(bf16_to_f32(hcout_pre[static_cast<std::size_t>(r) * hidden + d])) *
-                   static_cast<double>(bf16_to_f32(conf_w[static_cast<std::size_t>(d)]));
+                   static_cast<double>(conf_w[static_cast<std::size_t>(d)]);
         }
         for (int d = 0; d < rank; ++d) {
             dot += static_cast<double>(bf16_to_f32(mfeat[static_cast<std::size_t>(r) * rank + d])) *
-                   static_cast<double>(bf16_to_f32(conf_w[static_cast<std::size_t>(hidden + d)]));
+                   static_cast<double>(conf_w[static_cast<std::size_t>(hidden + d)]);
         }
         const double ref = 1.0 / (1.0 + std::exp(-dot));
         SEPPIA_TEST_CHECK(std::abs(static_cast<double>(c_pre[static_cast<std::size_t>(r)]) - ref) < 5e-4);
@@ -107,29 +138,51 @@ void test_markov_conf_and_gumbel(GpuContext& ctx, bool fast) {
     }
     SEPPIA_TEST_CHECK(mut_diff > 0.05);
 
-    DeviceArray<int32_t> out_tok(4u);
-    DeviceArray<int32_t> sparse_ids(4u * 64u);
-    DeviceArray<float> sparse_probs(4u * 64u);
-    dk::sample_sparse_gumbel(logits_dev.get(), vocab, 0, 64, 0.8f, 9999ULL, 10, out_tok.get(),
-                             sparse_ids.get(), sparse_probs.get(), ctx.stream.get());
-    ctx.sync();
-    const auto sids = sparse_ids.download();
-    const auto sprobs = sparse_probs.download();
-    const auto toks = out_tok.download();
-    bool sampled_in_topk = false;
-    float psum = 0.0f;
-    for (int i = 0; i < 64; ++i) {
-        SEPPIA_TEST_CHECK(sids[static_cast<std::size_t>(i)] >= 0 &&
-                         sids[static_cast<std::size_t>(i)] < vocab);
-        SEPPIA_TEST_CHECK(sprobs[static_cast<std::size_t>(i)] >= 0.0f);
-        psum += sprobs[static_cast<std::size_t>(i)];
-        if (sids[static_cast<std::size_t>(i)] == toks[0]) sampled_in_topk = true;
+    {   // Draws: every word as often as softmax(logits / temperature) says, also across blocks, and the logits stay.
+        constexpr int v_n = 600, draws = 20000;
+        constexpr float temp = 0.7f;
+        std::vector<float> l(v_n);
+        for (auto& x : l) x = static_cast<float>(rng.normal() * 1.5);
+        l[3] = 5.0f; l[299] = 4.5f; l[599] = 4.0f;
+        l[10] = std::numeric_limits<float>::quiet_NaN();
+        l[11] = -std::numeric_limits<float>::infinity();
+        std::vector<double> p(v_n, 0.0);
+        double sum = 0.0;
+        for (int v = 0; v < v_n; ++v) {
+            if (v != 10) sum += p[static_cast<std::size_t>(v)] = std::exp(static_cast<double>(l[static_cast<std::size_t>(v)]) / temp);
+        }
+        DeviceArray<float> l_dev(l);
+        DeviceArray<uint8_t> best_dev(dk::pick_scratch_bytes(v_n));
+        DeviceArray<int32_t> tok_dev(static_cast<std::size_t>(draws));
+        for (int d = 0; d < draws; ++d) {  // half of them differ in the seed, half in the place
+            dk::markov_pick(l_dev.get(), nullptr, nullptr, nullptr, v_n, 0, nullptr, temp, d % 2 ? 77u : 1000u + d, d % 2 ? d : 5,
+                            reinterpret_cast<float2*>(best_dev.get()), tok_dev.get() + d, ctx.stream.get());
+        }
+        ctx.sync();
+        std::vector<int> seen(v_n, 0);
+        for (const int32_t t : tok_dev.download()) {
+            SEPPIA_TEST_CHECK(t >= 0 && t < v_n);
+            ++seen[static_cast<std::size_t>(t)];
+        }
+        SEPPIA_TEST_CHECK(seen[10] == 0 && seen[11] == 0);
+        double chi = 0.0, rest_p = 0.0, rest_n = 0.0;
+        int cells = 0;
+        for (int v = 0; v < v_n; ++v) {
+            const double want = p[static_cast<std::size_t>(v)] / sum * draws, got = seen[static_cast<std::size_t>(v)];
+            if (want < 8.0) { rest_p += want; rest_n += got; continue; }
+            chi += (got - want) * (got - want) / want;
+            ++cells;
+        }
+        if (rest_p >= 8.0) { chi += (rest_n - rest_p) * (rest_n - rest_p) / rest_p; ++cells; }
+        const double dof = cells - 1;
+        std::printf("  draws: chi2 %.1f for %d cells\n", chi, cells);
+        SEPPIA_TEST_CHECK(cells > 20 && chi < dof + 5.0 * std::sqrt(2.0 * dof));
+        const auto after = l_dev.download();
+        for (std::size_t v = 0; v < l.size(); ++v) SEPPIA_TEST_CHECK(after[v] == l[v] || (v == 10 && std::isnan(after[v])));
     }
-    SEPPIA_TEST_CHECK(sampled_in_topk);
-    SEPPIA_TEST_CHECK(psum > 0.0f && psum <= 1.001f);
 }
 
-void test_compress_rollback_and_tap_ring(GpuContext& ctx) {
+void test_compress_rollback_and_remap(GpuContext& ctx) {
     Rng rng(8002ULL);
     const int dim = 512;
     std::vector<float> gate_w(static_cast<std::size_t>(dim), 0.1f);
@@ -181,33 +234,6 @@ void test_compress_rollback_and_tap_ring(GpuContext& ctx) {
     SEPPIA_TEST_CHECK(comp_a.download() == comp_b.download());
     SEPPIA_TEST_CHECK(st_v_a.download() == st_v_b.download());
 
-    const int row_elems = 3 * 128;
-    DeviceArray<uint16_t> ring(static_cast<std::size_t>(k_dspark_tap_ring_rows) * row_elems);
-    DeviceArray<uint16_t> out_lin(static_cast<std::size_t>(row_elems));
-    std::vector<uint16_t> src_rows(5u * row_elems);
-    for (std::size_t i = 0; i < src_rows.size(); ++i) {
-        src_rows[i] = f32_to_bf16(static_cast<float>((i % 31) + 1));
-    }
-    DeviceArray<uint16_t> src_dev(src_rows);
-
-    for (int round = 0; round < 16; ++round) {
-        const int base_pos = 133 + round;
-        dk::copy_tap_rows_to_ring(reinterpret_cast<const __nv_bfloat16*>(src_dev.get()),
-                                  reinterpret_cast<__nv_bfloat16*>(ring.get()),
-                                  base_pos % k_dspark_tap_ring_rows, 5, row_elems,
-                                  k_dspark_tap_ring_rows, ctx.stream.get());
-        dk::copy_ring_to_linear(reinterpret_cast<const __nv_bfloat16*>(ring.get()),
-                                reinterpret_cast<__nv_bfloat16*>(out_lin.get()),
-                                (base_pos + 2) % k_dspark_tap_ring_rows, 1, row_elems,
-                                k_dspark_tap_ring_rows, ctx.stream.get());
-    }
-    ctx.sync();
-    const auto lin_h = out_lin.download();
-    for (int i = 0; i < row_elems; ++i) {
-        SEPPIA_TEST_EQ(lin_h[static_cast<std::size_t>(i)],
-                       src_rows[static_cast<std::size_t>(2 * row_elems + i)]);
-    }
-
     std::vector<int32_t> active_map(32);
     for (int i = 0; i < 32; ++i) active_map[static_cast<std::size_t>(i)] = i * 3 + 1;
     std::vector<int32_t> local_idx = {0, 5, 17, 31};
@@ -251,6 +277,31 @@ void test_r6b_graph_key_source_mask() {
     SEPPIA_TEST_EQ(cache.find(c), &cache.entries[2]);
 }
 
+// Weights parked in RAM and brought back: a pointer into the middle of a buffer (scales behind their values) moves along.
+void test_wake_moves_inner_pointers(GpuContext& ctx) {
+    models::deepseek::LoadedWeights w;
+    constexpr std::size_t bytes = 1u << 20;
+    w.gpu_bufs.emplace_back(bytes);
+    CUDA_CHECK(cudaMemset(w.gpu_bufs[0].data(), 1, bytes));
+    CUDA_CHECK(cudaMemset(static_cast<uint8_t*>(w.gpu_bufs[0].data()) + 4096, 7, bytes - 4096));
+    w.layers.resize(1);
+    int32_t outside = 0;
+    auto& d = w.layers[0].wq_a;
+    d.data = w.gpu_bufs[0].data();
+    d.scales = static_cast<const uint8_t*>(w.gpu_bufs[0].data()) + 4096;
+    d.zeros = &outside;
+    w.sleep_to_ram(ctx.stream.get());
+    DeviceArray<uint8_t> in_the_way(bytes);  // so that the old place is taken
+    w.wake_from_ram(ctx.stream.get());
+    ctx.sync();
+    SEPPIA_TEST_CHECK(d.data == w.gpu_bufs[0].data() && d.zeros == &outside);
+    SEPPIA_TEST_CHECK(static_cast<const uint8_t*>(d.scales) - static_cast<const uint8_t*>(d.data) == 4096);
+    uint8_t v[2]{};
+    CUDA_CHECK(cudaMemcpy(&v[0], d.data, 1, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&v[1], d.scales, 1, cudaMemcpyDeviceToHost));
+    SEPPIA_TEST_CHECK(v[0] == 1 && v[1] == 7);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -262,8 +313,9 @@ int main(int argc, char** argv) {
     GpuContext ctx;
     VramScope vram;
     test_markov_conf_and_gumbel(ctx, fast);
-    test_compress_rollback_and_tap_ring(ctx);
+    test_compress_rollback_and_remap(ctx);
     test_r6b_graph_key_source_mask();
+    test_wake_moves_inner_pointers(ctx);
     vram.check_clean("kernels_deepseek_dspark");
     std::printf("[PASS] kernels_deepseek_dspark\n");
     return 0;

@@ -452,6 +452,17 @@ void unset_env(const char* name) {
 #endif
 }
 
+std::optional<uint64_t> process_disk_read_bytes() {
+#ifdef __linux__
+    std::ifstream in("/proc/self/io");
+    std::string key;
+    for (uint64_t value = 0; in >> key >> value;) {
+        if (key == "read_bytes:") return value;
+    }
+#endif
+    return std::nullopt;
+}
+
 uint64_t process_id() noexcept {
 #ifdef _WIN32
     return static_cast<uint64_t>(GetCurrentProcessId());

@@ -1,4 +1,5 @@
 #include "kernels/dense/s8tc_device.cuh"
+#include "kernels/dense/s8tc_sm70.h"
 
 #include "core/check.h"
 #include "core/cuda_check.h"
@@ -116,6 +117,8 @@ __global__ void __launch_bounds__(Warps * 32)
 s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
                         const float2* __restrict__ q8_ds, void* __restrict__ out, int rows,
                         int cols, int active_m, DenseEpilogue epi) {
+    // s8tc_sk_warps never picks the other widths for this card, so do not spend compile time on them.
+    if constexpr ((Warps == 4) != (SEPPIA_SM70_SHIMS == 0)) return;
     const int m_off = static_cast<int>(blockIdx.x) * (BT * 8);
     if (m_off >= active_m) return;
     const int loc_m = min(BT * 8, active_m - m_off);
@@ -458,6 +461,14 @@ s8tc_gemv_64r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restr
     pdl_trigger();
 }
 
+// Warps per row tile. sm_70 waits longer per step, so it wants more blocks of the tile in flight. The choice must not depend on
+// the batch size: the float sums are grouped per warp, and a token gives the same bits alone and in a batch of up to 32.
+// Above that s8tc_tiled takes over with 4 groups, so a last bit can differ (on every card for q6_k, on sm_70 for the others).
+int s8tc_sk_warps(int n_tiles, int eff_sms) {
+    if (!is_sm70_device()) return 4;
+    return (n_tiles <= 4 * eff_sms) ? 16 : 8;
+}
+
 template <weights::DenseFormat Fmt, int BT, bool OutF32, l2::Evict Evict>
 void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
                          void* out, int sms, bool use_pdl, DenseEpilogue epi,
@@ -477,17 +488,26 @@ void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, c
                                   stream, pdl, w_bytes, q8_qs, q8_ds, out, w.rows, w.cols, m, epi));
         } else {
             const dim3 grid(gm, static_cast<unsigned>(n_tiles));
-            if constexpr (BT == 1) {
-                if (m == 1) {
-                    CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, 1, 4, OutF32, k_ev, true>,
-                                          grid, dim3(128), 0, stream, pdl, w_bytes, q8_qs, q8_ds,
-                                          out, w.rows, w.cols, m, epi));
-                    return;
+            auto launch = [&](auto warps_c) {
+                constexpr int k_warps = decltype(warps_c)::value;
+                if constexpr (BT == 1) {
+                    if (m == 1) {
+                        CUDA_CHECK(pdl_launch(
+                            s8tc_gemv_16r_sk_kernel<Fmt, 1, k_warps, OutF32, k_ev, true>, grid,
+                            dim3(k_warps * 32), 0, stream, pdl, w_bytes, q8_qs, q8_ds, out, w.rows,
+                            w.cols, m, epi));
+                        return;
+                    }
                 }
+                CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, BT, k_warps, OutF32, k_ev>, grid,
+                                      dim3(k_warps * 32), 0, stream, pdl, w_bytes, q8_qs, q8_ds,
+                                      out, w.rows, w.cols, m, epi));
+            };
+            switch (s8tc_sk_warps(n_tiles, eff_sms)) {
+                case 16: launch(std::integral_constant<int, 16>{}); break;
+                case 8: launch(std::integral_constant<int, 8>{}); break;
+                default: launch(std::integral_constant<int, 4>{}); break;
             }
-            CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, BT, 4, OutF32, k_ev>, grid, dim3(128),
-                                  0, stream, pdl, w_bytes, q8_qs, q8_ds, out, w.rows, w.cols, m,
-                                  epi));
         }
     };
     if (gm > 1u) {
@@ -662,6 +682,7 @@ void s8tc_gemv_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const fl
     SEPPIA_CHECK(w.layout == weights::DenseLayout::s8tc_16x32 && w.row_map == nullptr &&
                      s8tc_matrix_bytes(w.format, w.rows, w.cols) > 0,
                  "dense::s8tc_gemv_q8: invalid descriptor");
+    if (s8tc_sm70_gemv(w, m, q8_qs, q8_ds, out_bf16, out_f32, epi, sms, split_partial, split_done, stream)) return;
     SEPPIA_CHECK(m <= 16 || epi.kind == DenseEpilogueKind::none,
                  "dense::s8tc_gemv_q8: fused epilogue requires m <= 16");
     dispatch_s8tc_fmt(w.format, "dense::s8tc_gemv_q8: unsupported format", [&](auto fmt_c) {

@@ -47,6 +47,27 @@ kernels::rope::Params to_rope_params(const kernels::attn::mla::RopeSpec& r, int 
 
 }  // namespace
 
+kernels::rope::Params window_rope_params(const kernels::attn::mla::RopeSpec& rope, int head_dim) noexcept {
+    return to_rope_params(rope, head_dim);
+}
+
+void store_window_rows(Ctx& c, Tensor<__nv_bfloat16> kv_lat, const kernels::attn::mla::RopeSpec& rope, int head_dim,
+                       int rope_dim, int pos_base, const DualLatentCacheView& cache) {
+    if (c.is_measuring() || kv_lat.rows <= 0) return;
+    kernels::rope::Args r{};
+    r.q = kv_lat.data;
+    r.tokens = kv_lat.rows;
+    r.q_heads = 1;
+    r.q_row_stride = head_dim;
+    r.pos_offset = pos_base;
+    r.rope_offset = head_dim - rope_dim;
+    r.params = to_rope_params(rope, head_dim);
+    kernels::rope::apply_interleaved(r, c.stream);
+    const auto pack = cache.kv_format == kernels::attn::mla::LatentKvFormat::fp16 ? kernels::attn::mla::pack_window_fp16
+                                                                                  : kernels::attn::mla::pack_window_fp8;
+    pack(kv_lat.data, kv_lat.rows, pos_base, cache.ring_slots, cache.window_ring, c.stream, nullptr);
+}
+
 void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos_base,
                                   const std::int32_t* pos_dev, DualLatentCacheView& cache,
                                   Tensor<__nv_bfloat16> out,
@@ -62,6 +83,11 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
     }
 
     const int tokens = x.rows;
+    if (cache.window_ring != nullptr && update_cache && tokens > 1 &&
+        window_size - 1 + tokens > cache.ring_slots) {
+        throw std::invalid_argument(
+            "DualLatentAttention::forward: the window ring is too small for this many tokens at once");
+    }
     auto tmp = c.scope();
     const gpu::Facts& f = detail::resolve_facts(facts);
     const gpu::Paths& p = detail::resolve_paths(paths);
@@ -69,6 +95,10 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
     auto q_low = c.alloc<__nv_bfloat16>(tokens, q_lora_rank);
     auto q_buf = c.alloc<__nv_bfloat16>(tokens, q_heads * head_dim);
     auto o_attn = c.alloc<__nv_bfloat16>(tokens, q_heads * head_dim);
+    Workspace split_ws{};
+    if (tokens <= kernels::attn::mla::dual_branch_split_tokens()) {
+        split_ws = c.alloc_ws(kernels::attn::mla::dual_branch_decode_scratch_bytes(tokens, q_heads));
+    }
     auto o_grouped = c.alloc<__nv_bfloat16>(tokens, o_groups * o_lora_rank);
 
     Tensor<__nv_bfloat16> kv_lat{};
@@ -393,7 +423,10 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
         dargs.apply_inverse_rope = true;
         dargs.rope = rope;
         dargs.kv_format = cache.kv_format;
+        dargs.split_scratch = split_ws.data;
+        dargs.split_scratch_bytes = split_ws.bytes;
         if (tokens == 1) {
+            dargs.sms = f.sms;
             kernels::attn::mla::dual_branch_decode(dargs, c.stream);
         } else {
             kernels::attn::mla::dual_branch_prefill(dargs, c.stream);
@@ -415,6 +448,10 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
             gargs.format = wo_a.format;
             gargs.global_scale = wo_a.global_scale;
             kernels::dense::grouped_proj(gargs, c.stream);
+        }
+    } else if (kernels::dense::supports_grouped_gemv(wo_a, tokens, o_groups)) {
+        if (!c.is_measuring()) {
+            kernels::dense::grouped_gemv_bf16(o_attn.data, tokens, o_groups, wo_a, o_grouped.data, f, p, c.stream);
         }
     } else {
         auto gp_scope = c.scope();

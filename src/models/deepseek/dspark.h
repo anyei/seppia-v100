@@ -7,6 +7,7 @@
 #include "models/common/pruned_head.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/load.h"
+#include "nn/ctx.h"
 #include "seppia/draft.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/model_config.h"
@@ -14,11 +15,14 @@
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>
+#include <vector_types.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -30,8 +34,7 @@ inline constexpr int k_dspark_block_size = 5;
 inline constexpr int k_dspark_max_draft = 4;
 inline constexpr int k_dspark_markov_rank = 256;
 inline constexpr int k_dspark_conf_in_dim = k_hidden_dim + k_dspark_markov_rank;
-inline constexpr int k_dspark_sparse_k = 64;
-inline constexpr int k_dspark_tap_ring_rows = 8;
+inline constexpr int k_dspark_history_rows = k_window_tokens;  // a draft looks back this far
 
 struct DSparkWeights {
     int num_layers = k_mtp_layers;
@@ -56,7 +59,9 @@ struct DSparkWeights {
     const float* final_norm = nullptr;
     weights::Dense markov_w1{};
     weights::Dense markov_w2{};
-    const __nv_bfloat16* conf_proj = nullptr;
+    const float* conf_proj = nullptr;
+    int32_t noise_token = k_dspark_noise_token_id;
+    int num_taps = 3;
 
     std::vector<LayerWeights> layers;
     std::vector<int32_t> active_expert_ids;
@@ -80,26 +85,18 @@ namespace dk {
 void fill_block_tokens(const int32_t* anchor_dev, int32_t noise_token, int block_size,
                        int32_t* out_tokens_dev, Stream stream);
 
-void add_main_hidden_bf16(__nv_bfloat16* embed_bf16, const __nv_bfloat16* main_h_bf16, int count,
-                          Stream stream);
-
-void markov_adjust_logits(float* logits_f32, const int32_t* prev_tok_dev,
-                          const __nv_bfloat16* w1_bf16, const __nv_bfloat16* w2_bf16, int vocab,
-                          int rank, __nv_bfloat16* out_feat_bf16, Stream stream);
+// feature = w1[previous token] (out_feat_bf16, also for the confidence), logits += w2 * feature, then one word:
+// temperature 0: the best one, the first of equals; else a draw from softmax(logits / temperature) over all words, so the
+// logits as they stand afterwards are what head::verify_accept needs to accept or refuse it fairly.
+// w1 or w2 null: the logits stay as they are. block_best: pick_scratch_bytes.
+void markov_pick(float* logits_f32, const int32_t* prev_tok_dev, const __nv_bfloat16* w1_bf16, const __nv_bfloat16* w2_bf16, int vocab,
+                 int rank, __nv_bfloat16* out_feat_bf16, float temperature, uint64_t seed, int pos, float2* block_best,
+                 int32_t* out_tok_dev, Stream stream);
+constexpr std::size_t pick_scratch_bytes(int vocab) noexcept { return (static_cast<std::size_t>(vocab) + 255u) / 256u * 8u; }
 
 void eval_conf_pre_norm(const __nv_bfloat16* hcout_pre_norm_bf16,
-                        const __nv_bfloat16* markov_feat_bf16, const __nv_bfloat16* conf_w_bf16,
+                        const __nv_bfloat16* markov_feat_bf16, const float* conf_w_f32,
                         int hidden, int markov_dim, int n_out, float* out_conf_f32, Stream stream);
-
-void sample_sparse_gumbel(const float* logits_f32, int vocab, int row_idx, int k_sparse,
-                          float temperature, uint64_t seed, int pos, int32_t* out_tok_dev,
-                          int32_t* out_sparse_ids_dev, float* out_sparse_probs_dev, Stream stream);
-
-void copy_tap_rows_to_ring(const __nv_bfloat16* src_taps, __nv_bfloat16* ring_buf, int start_slot,
-                           int n_rows, int row_elems, int ring_slots, Stream stream);
-
-void copy_ring_to_linear(const __nv_bfloat16* ring_buf, __nv_bfloat16* dst_buf, int start_slot,
-                         int n_rows, int row_elems, int ring_slots, Stream stream);
 
 void remap_expert_indices(const int32_t* local_idx, const int32_t* active_map, int count,
                           int32_t* global_idx, Stream stream);
@@ -114,11 +111,21 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
                                                    const draft::Settings& settings,
                                                    const gpu::Facts& facts, Stream stream);
 
+// A drafter in a GGUF file of its own. Its experts are layers of the target's CPU pool (LoadedWeights::drafter_spill_index).
+std::unique_ptr<DSparkWeights> load_dspark_gguf(const checkpoint::Bundle& bundle, const LoadedWeights& target, Stream stream);
+
+// What the drafter needs from the runtime when its experts are in the target's CPU pool.
+struct DSparkPool {
+    SpillMoe* spill = nullptr;
+    std::function<void()> begin;         // before the first launch of a draft
+    std::function<void(int rows)> end;   // after the last one
+};
+
 class DeepSeekDSpark final : public draft::Drafter {
   public:
     DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights, const draft::SharedWeights& shared,
                    const draft::Settings& settings, const gpu::Facts& facts,
-                   const gpu::Paths& paths, Stream stream);
+                   const gpu::Paths& paths, Stream stream, DSparkPool pool = {});
     ~DeepSeekDSpark() noexcept override;
 
     DeepSeekDSpark(const DeepSeekDSpark&) = delete;
@@ -145,9 +152,15 @@ class DeepSeekDSpark final : public draft::Drafter {
                       const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
                       Stream stream) override;
 
-    void stage_taps(const __nv_bfloat16* taps_bf16_dev, int n_rows, int base_pos, Stream stream);
-    void commit_taps(int pos0, int n_acc, Stream stream);
-    void forget_from(int pos) noexcept;
+    // Rows [from, to) of the history are in the rings.
+    int history_from() const noexcept { return history_from_; }
+    int history_to() const noexcept { return history_to_; }
+    // All rows that a draft at this position looks at are there.
+    bool can_draft_at(int pos) const noexcept {
+        return pos > 0 && pos == history_to_ && history_from_ <= std::max(0, pos - k_dspark_history_rows);
+    }
+    void reset_slot(int32_t slot_id, Stream stream) override;
+    void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override;
 
     bool uses_mapped_meta() const noexcept { return static_cast<bool>(mapped_meta_); }
     const DSparkWeights& weights() const noexcept { return *weights_; }
@@ -162,33 +175,32 @@ class DeepSeekDSpark final : public draft::Drafter {
   private:
     void init_meta_storage();
     void upload_step_meta(const DSparkStepMeta& meta, Stream stream);
-    void run_block_body(int pos_base, int n_out, const __nv_bfloat16* anchor_tap_bf16,
-                        Stream stream);
-    void run_block_head(int pos_base, int n_out, float temperature, uint64_t seed, Stream stream);
+    // Taps of the tokens at pos0, pos0 + 1, ...: rows of num_taps * hidden values. The last ones that fit are kept.
+    void add_history(const __nv_bfloat16* taps, int rows, int pos0, Stream stream);
+    void emit_history(nn::Ctx& c, const __nv_bfloat16* taps, int rows, int pos0) const;
+    void emit_block(nn::Ctx& c, int pos, int rows) const;
+    void emit_head(nn::Ctx& c, int pos, int rows, float temperature, uint64_t seed) const;
+    void forget_from(int pos) noexcept;
+    const DSparkStepMeta* step_meta_dev() const noexcept {
+        return static_cast<const DSparkStepMeta*>(mapped_meta_ ? mapped_meta_.device_ptr() : meta_dev_.data());
+    }
 
     std::unique_ptr<DSparkWeights> weights_;
     draft::SharedWeights shared_{};
     draft::Settings settings_{};
     gpu::Facts facts_{};
     gpu::Paths paths_{};
+    DSparkPool pool_{};
     int max_draft_tokens_ = k_dspark_max_draft;
     int ring_slots_ = k_window_ring_slots;
     uint64_t fingerprint_ = 0;
     std::array<int, 3> tap_layers_ = k_default_tap_layers;
 
     Stream main_stream_ = nullptr;
-    cuda::OwnedStream side_stream_;
-    cuda::Event fork_ev_;
-    cuda::Event join_ev_;
-    cuda::Event commit_done_ev_;
-    bool commit_ev_recorded_ = false;
-
     std::vector<cuda::DeviceBuffer> window_rings_;
-    cuda::DeviceBuffer tap_ring_dev_;
-    cuda::DeviceBuffer tap_committed_dev_;
-    int staged_base_pos_ = 0;
-    int staged_rows_ = 0;
-    int committed_pos_ = 0;
+    int history_from_ = 0;
+    int history_to_ = 0;
+    bool is_restored_ = false;  // from a checkpoint; the engine then calls reset_slot once, which must leave it
 
     cuda::MappedHost mapped_meta_;
     cuda::PinnedHost pinned_meta_;
@@ -203,15 +215,14 @@ class DeepSeekDSpark final : public draft::Drafter {
     cuda::DeviceBuffer prop_tokens_dev_;
     cuda::DeviceBuffer prop_conf_dev_;
     cuda::DeviceBuffer prop_count_dev_;
-    cuda::DeviceBuffer sparse_ids_dev_;
-    cuda::DeviceBuffer sparse_probs_dev_;
     cuda::DeviceBuffer markov_feat_dev_;
 
+    cuda::PinnedHost host_out_;  // tokens, then confidences
+
     std::vector<int32_t> ctx_tokens_;
-    std::vector<std::vector<std::byte>> ckpt_rings_;
-    std::vector<std::byte> ckpt_tap_committed_;
+    std::vector<cuda::DeviceBuffer> ckpt_rings_;
     std::vector<int32_t> ckpt_ctx_tokens_;
-    int ckpt_committed_pos_ = 0;
+    std::array<int, 2> ckpt_history_{};
 };
 
 }  // namespace seppia::models::deepseek

@@ -94,6 +94,7 @@ struct WeightPass {
     Bump heap = Bump::measure();
     std::size_t stage_bytes = 0;
     Upload* io = nullptr;
+    bool tiles = false;  // quantized matrices as 16x32 tiles, for the V100's own kernels
 
     void* stage(std::size_t bytes) {
         stage_bytes = std::max(stage_bytes, bytes);
@@ -253,6 +254,37 @@ std::optional<weights::Dense> try_load_stacked_nvfp4(
     return out;
 }
 
+weights::Dense load_tiles(std::span<const checkpoint::TensorInfo* const> entries,
+                          std::span<const int> row_counts, int total_rows, int cols,
+                          weights::DenseFormat fmt, std::size_t bytes, WeightPass& pass) {
+    constexpr std::size_t k_stage_bytes = std::size_t{16} << 20;
+    const std::size_t row_bytes = dense_slice_bytes(1, cols, fmt).data_bytes;
+    const int step = std::max(16, static_cast<int>(k_stage_bytes / row_bytes) & ~15);
+    auto* dst = static_cast<std::byte*>(pass.heap.alloc(bytes, 256));
+    int done = 0;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const checkpoint::TensorInfo& t = *entries[i];
+        SEPPIA_CHECK(t.bytes == static_cast<std::size_t>(row_counts[i]) * row_bytes,
+                     "dflash2: quantized tensor byte size mismatch for " + t.name);
+        for (int r = 0; r < row_counts[i]; r += step) {
+            const int n = std::min(step, row_counts[i] - r);
+            const std::size_t from = static_cast<std::size_t>(r) * row_bytes, len = static_cast<std::size_t>(n) * row_bytes;
+            void* const stage = pass.stage(len);
+            if (pass.io) {
+                const cuda::UploadSlice slice{t.mapped, t.file_offset + from, len, stage, t.mapped ? nullptr : t.data + from};
+                pass.io->uploader.upload(std::span<const cuda::UploadSlice>(&slice, 1), pass.io->stream);
+                const std::size_t at = done > 0 ? seppia::kernels::dense::s8tc_matrix_bytes(fmt, done, cols) : 0;
+                seppia::kernels::dense::repack_to_s8tc(stage, fmt, n, cols, dst + at, pass.io->stream);
+                cuda::sync_setup(pass.io->stream);
+            }
+            done += n;
+        }
+    }
+    weights::Dense out{dst, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt};
+    out.layout = weights::DenseLayout::s8tc_16x32;
+    return out;
+}
+
 weights::Dense load_raw_quant_stacked(std::span<const checkpoint::TensorInfo* const> entries,
                                       std::span<const int> row_counts, int cols,
                                       weights::DenseFormat fmt, WeightPass& pass) {
@@ -260,6 +292,12 @@ weights::Dense load_raw_quant_stacked(std::span<const checkpoint::TensorInfo* co
     for (std::size_t i = 0; i < entries.size(); ++i) {
         check_tensor_shape(*entries[i], {row_counts[i], cols});
         total_rows += row_counts[i];
+    }
+    const auto whole = [](int rows) { return rows % 16 == 0; };
+    if (const auto bytes = pass.tiles && std::ranges::all_of(row_counts, whole)
+                               ? seppia::kernels::dense::s8tc_matrix_bytes(fmt, total_rows, cols)
+                               : 0) {
+        return load_tiles(entries, row_counts, total_rows, cols, fmt, bytes, pass);
     }
     const DenseSliceBytes total_slice = dense_slice_bytes(total_rows, cols, fmt);
     auto* dst = static_cast<std::byte*>(pass.heap.alloc(total_slice.data_bytes, 256));
@@ -477,6 +515,7 @@ WeightSet load_weights(const Config& cfg, const checkpoint::Bundle& bundle,
                        weights::DenseFormat format, const gpu::Facts& facts,
                        const gpu::Paths& paths, WeightPass& pass) {
     WeightSet out{};
+    pass.tiles = facts.cc_major == 7;
     const int hidden = cfg.hidden_size;
     const int inter = cfg.intermediate_size;
     const int q_dim = cfg.q_dim();

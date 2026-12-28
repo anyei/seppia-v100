@@ -76,6 +76,7 @@ class ImageCache {
         int grid_min_pixels = 0;
         int grid_max_tokens = 0;
         int grid_max_side_px = 0;
+        int grid_patch_px = 0;
         image::ResizePolicy resize_policy = image::ResizePolicy::area_u8;
         image::AlphaBg alpha_bg = image::AlphaBg::checkerboard;
 

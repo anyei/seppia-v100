@@ -264,10 +264,95 @@ void test_repack_bijection_and_validation() {
                                                        weights::ExpertLayout::mxfp4_col_g32));
 }
 
-void test_fused_parity_sparsity_and_slices() {
+// A token's result has the same bits whatever else is computed with it, and with any number of threads.
+void test_same_bits_alone_and_in_a_batch() {
+    struct Size {
+        int hidden, inter, parts;
+    };
+    for (const Size z : {Size{768, 4096, 16}, Size{1536, 7168, 28}, Size{256, 256, 1}, Size{256, 1120, 4}}) {
+        SEPPIA_TEST_EQ(seppia::models::detail::fused_parts(z.inter / 32), z.parts);
+        if (z.parts > 1 && (z.inter / 32) % 2 == 0) {  // two CPU nodes: the cut of the parts is the cut of the pages
+            SEPPIA_TEST_EQ((z.inter / 32) * (z.parts / 2) / z.parts * 32, expert_row_begin(z.inter, std::array{0.5, 1.0}, 1));
+        }
+        SplitMix64 rng{0x77AA00FF12344321ULL + static_cast<uint64_t>(z.inter)};
+        constexpr int k_experts = 12, k_top_k = 10, k_rows = 8;
+        const std::size_t w1_stride = static_cast<std::size_t>(z.inter) * (z.hidden / 32) * k_mxfp4_block_bytes;
+        const std::size_t w2_stride = static_cast<std::size_t>(z.hidden) * (z.inter / 32) * k_mxfp4_block_bytes;
+        std::vector<uint8_t> w1, w2;
+        for (int e = 0; e < k_experts; ++e) {
+            const auto a = make_mxfp4_matrix(rng, z.inter, z.hidden), b = make_mxfp4_matrix(rng, z.hidden, z.inter);
+            w1.insert(w1.end(), a.begin(), a.end());
+            w2.insert(w2.end(), b.begin(), b.end());
+        }
+        const std::vector<uint8_t> w2_rows(w2.begin(), w2.begin() + static_cast<std::ptrdiff_t>(w2_stride));
+        repack_mxfp4_experts_col_g32_inplace(w2.data(), k_experts, z.hidden, z.inter, 8);
+        std::vector<float> x(static_cast<std::size_t>(k_rows) * z.hidden);
+        for (float& v : x) v = rng.uniform(-0.3f, 0.3f);
+        kernels::MoeShape shape{};
+        shape.hidden = z.hidden;
+        shape.inter = z.inter;
+        shape.experts = k_experts;
+        shape.top_k = k_top_k;
+        shape.act = kernels::MoeAct::squared_relu_tanh;
+        shape.act_clamp = 7.0f;
+        kernels::Expert ex{};
+        ex.w13 = w1.data();
+        ex.w2 = w2.data();
+        ex.w13_format = ex.w2_format = kernels::ExpertFormat::mxfp4;
+        ex.gate_up = kernels::GateUpLayout::nongated;
+        ex.w2_layout = kernels::ExpertLayout::mxfp4_col_g32;
+        const std::span<const float> xs(x);
+        const auto hidden = static_cast<std::size_t>(z.hidden);
+
+        for (const CpuMoeIsa isa : supported_isas_on_host()) {
+            if (isa == CpuMoeIsa::scalar && z.inter > 4096) continue;  // slow
+            std::vector<std::vector<float>> alone;  // [row * experts + expert]
+            for (const int workers : {1, 7, 31, 0 /* divided over two CPU nodes */}) {
+                ExpertPoolPlan plan{};
+                plan.worker_count = workers;
+                if (workers == 0) {
+                    const std::vector<std::vector<int>> cpus{{0, 0, 0}, {0, 0}};
+                    plan = plan_split_expert_pool(cpus, std::array{0.5, 1.0}, 0);
+                    for (auto& set : plan.worker_cpu_sets) set.clear();  // any core
+                }
+                ExpertPool pool(plan, z.hidden, z.inter, k_rows, k_top_k, isa);
+                if (alone.empty()) {
+                    for (int r = 0; r < k_rows; ++r) {
+                        for (int e = 0; e < k_experts; ++e) {
+                            std::vector<int32_t> ids(k_top_k, -1);
+                            ids[0] = e;
+                            std::vector<float> out(k_top_k * hidden);
+                            pool.run_layer(ex, shape, w1_stride, w2_stride, 1, ids, xs.subspan(static_cast<std::size_t>(r) * hidden, hidden), out);
+                            alone.emplace_back(out.begin(), out.begin() + z.hidden);
+                        }
+                    }
+                    const auto oracle = reference_expert_sqrelu_f64(w1.data(), w2_rows.data(), x.data(), z.hidden, z.inter, 7.0f,
+                                                                    isa == CpuMoeIsa::scalar || isa == CpuMoeIsa::avx512_bf16);
+                    SEPPIA_TEST_CHECK(rel_l2_f64(alone[0], oracle) <= 5e-4);
+                }
+                for (const int rows : {1, 2, 3, 5, 8}) {
+                    for (const int used : {1, 4, k_top_k}) {
+                        std::vector<int32_t> ids(static_cast<std::size_t>(rows) * k_top_k, -1);
+                        for (int r = 0; r < rows; ++r) {
+                            for (int k = 0; k < used; ++k) ids[static_cast<std::size_t>(r) * k_top_k + k] = (r * 5 + k) % k_experts;
+                        }
+                        std::vector<float> out(ids.size() * hidden);
+                        pool.run_layer(ex, shape, w1_stride, w2_stride, rows, ids, xs.first(static_cast<std::size_t>(rows) * hidden), out);
+                        for (std::size_t i = 0; i < ids.size(); ++i) {
+                            if (ids[i] < 0) continue;
+                            const auto& want = alone[i / k_top_k * k_experts + static_cast<std::size_t>(ids[i])];
+                            SEPPIA_TEST_EQ(std::memcmp(out.data() + i * hidden, want.data(), hidden * sizeof(float)), 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_fused_parity_sparsity_and_slices(int k_inter) {
     SplitMix64 rng{0xABCD0123456789EFULL};
     constexpr int k_hidden = 256;
-    constexpr int k_inter = 256;
     constexpr int k_experts = 8;
     constexpr int k_top_k = 4;
     const std::size_t w1_stride =
@@ -750,7 +835,9 @@ void test_8thread_tsan_stress_and_speedup_bench() {
 int main() {
     return seppia::test::run("spill_mxfp4_sparse", [] {
         test_repack_bijection_and_validation();
-        test_fused_parity_sparsity_and_slices();
+        test_same_bits_alone_and_in_a_batch();
+    test_fused_parity_sparsity_and_slices(256);   // one part
+    test_fused_parity_sparsity_and_slices(1792);  // two
         test_v2_header_and_ro_gguf_mmap_fallback_guard();
         test_8thread_tsan_stress_and_speedup_bench();
     });

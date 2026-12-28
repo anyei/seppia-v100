@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <random>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -541,6 +543,106 @@ void test_nemochonk_dsa_indexer_2048(GpuContext& gpu, uint64_t seed) {
         }
         SEPPIA_TEST_CHECK(overlap_s >= k_budget - 8);
         SEPPIA_TEST_CHECK(overlap_u >= k_budget - 8);
+    }
+}
+
+// The scores behind the choice of tokens, against fp64; pages in mixed order; a row alone in another batch gets the same bits.
+void test_qsa_scores(GpuContext& gpu, uint64_t seed, bool bench) {
+    namespace attn = seppia::kernels::attn;
+    constexpr int k_d = attn::k_qsa_head_dim;
+    struct Case {
+        int n, m, heads;
+        bool weights, pages;
+    };
+    std::vector<Case> cases{{2000, 64, 16, true, true}, {2003, 33, 16, true, false}, {1500, 9, 3, false, true},
+                            {17500, 64, 16, true, true}, {700, 100, 4, false, false}};
+    if (bench) cases = {{99573, 64, 16, true, true}, {13449, 64, 16, true, true}, {99573, 8, 16, true, true}};
+    for (const Case& cs : cases) {
+        Rng rng(seed);
+        constexpr int k_page = attn::k_kv_page_tokens;
+        const int pages = (cs.n + k_page - 1) / k_page, max_blocks = pages * k_page;
+        std::vector<int32_t> table(static_cast<std::size_t>(pages));
+        for (int i = 0; i < pages; ++i) table[static_cast<std::size_t>(i)] = cs.pages ? pages - 1 - i : i;
+        std::vector<uint8_t> pool(static_cast<std::size_t>(max_blocks) * k_d);
+        for (auto& v : pool) v = f32_to_e4m3(static_cast<float>(rng.normal()));
+        auto q = randn_bf16(rng, static_cast<std::size_t>(cs.m) * cs.heads * k_d, 0.6);
+        for (std::size_t i = 0; i < q.size(); ++i) q[i] *= std::ldexp(1.0f, static_cast<int>(i / k_d % 9) * 5 - 20);
+        const auto w = randn_bf16(rng, static_cast<std::size_t>(cs.m) * cs.heads, 0.5);
+        DeviceArray<uint8_t> d_pool(pool);
+        DeviceArray<uint16_t> d_q(to_bf16(q)), d_w(to_bf16(w));
+        DeviceArray<int32_t> d_table(table);
+        constexpr int k_budget = 512;
+        DeviceArray<int32_t> d_sel(static_cast<std::size_t>(cs.m) * k_budget), d_cnt(cs.m);
+        const float scale = 1.0f / std::sqrt(512.0f);
+        const std::size_t bytes = attn::qsa_index_select_scratch_bytes(cs.m, max_blocks);
+
+        auto run = [&](int first, int rows, DeviceArray<uint8_t>& ws) {
+            attn::QsaIndexSelect sel{};
+            sel.q_idx = d_q.get() + static_cast<std::size_t>(first) * cs.heads * k_d;
+            sel.k_pool_fp8 = d_pool.get();
+            sel.m = rows;
+            sel.q_heads = cs.heads;
+            sel.compress_ratio = 1;
+            sel.budget_tokens = k_budget;
+            sel.pos0 = cs.n - cs.m + first;
+            sel.max_blocks = max_blocks;
+            sel.scratch = ws.get();
+            sel.scratch_bytes = bytes;
+            sel.selected_blocks = d_sel.get();
+            sel.selected_counts = d_cnt.get();
+            sel.sort_output = false;
+            sel.block_table = d_table.get();
+            sel.max_pages = pages;
+            sel.q_weights_bf16 = cs.weights ? d_w.get() + static_cast<std::size_t>(first) * cs.heads : nullptr;
+            sel.score_scale = scale;
+            attn::qsa_index_select(sel, gpu.stream.get());
+        };
+        DeviceArray<uint8_t> ws(bytes);
+        run(0, cs.m, ws);
+        gpu.sync();
+        if (bench) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 200; ++i) run(0, cs.m, ws);
+            gpu.sync();
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 200;
+            std::printf("  choose from %d for %d rows: %.0f us\n", cs.n, cs.m, us);
+            continue;
+        }
+        const auto got = ws.download();
+        const auto* const g = reinterpret_cast<const float*>(got.data());
+        double err = 0.0, ref2 = 0.0;
+        for (int mi = 0; mi < cs.m; mi += cs.n > 4000 ? 9 : 1) {
+            for (int b = 0; b < cs.n - cs.m + mi + 1; ++b) {
+                const int pb = table[static_cast<std::size_t>(b / k_page)] * k_page + b % k_page;
+                double total = 0.0;
+                for (int h = 0; h < cs.heads; ++h) {
+                    double dot = 0.0;
+                    for (int d = 0; d < k_d; ++d) {
+                        dot += static_cast<double>(q[(static_cast<std::size_t>(mi) * cs.heads + h) * k_d + d]) *
+                               fp8_e4m3_to_f32(pool[static_cast<std::size_t>(pb) * k_d + d]);
+                    }
+                    if (dot > 0.0) total += dot * (cs.weights ? w[static_cast<std::size_t>(mi) * cs.heads + h] : 1.0f);
+                }
+                total *= scale;
+                const double diff = g[static_cast<std::size_t>(mi) * max_blocks + b] - total;
+                err += diff * diff;
+                ref2 += total * total;
+            }
+        }
+        std::printf("  scores %d x %d, %d heads: error %.2e\n", cs.m, cs.n, cs.heads, std::sqrt(err / ref2));
+        SEPPIA_TEST_CHECK(std::sqrt(err / ref2) < 1e-5);
+
+        if (cs.m < 9) continue;
+        DeviceArray<uint8_t> ws2(bytes);
+        run(1, 8, ws2);
+        gpu.sync();
+        const auto got2 = ws2.download();
+        const auto* const g2 = reinterpret_cast<const float*>(got2.data());
+        for (int mi = 0; mi < 8; ++mi) {
+            SEPPIA_TEST_CHECK(std::memcmp(g2 + static_cast<std::size_t>(mi) * max_blocks,
+                                          g + static_cast<std::size_t>(mi + 1) * max_blocks,
+                                          static_cast<std::size_t>(cs.n - cs.m + mi + 2) * sizeof(float)) == 0);
+        }
     }
 }
 
@@ -1780,19 +1882,124 @@ void test_gdp_commit_fused_all_704_channels(Stream stream) {
     }
 }
 
+// V100: reading with sparse attention in blocks of one token, int8 cache, against exact sums; query tokens choose what they like.
+void test_sparse_attention_one_sm70(const GpuContext& gpu, bool time) {
+    if (gpu.facts.cc_major != 7) return;
+    namespace attn = kernels::attn;
+    constexpr int k_d = 256, k_heads = 8, k_groups = 8, k_top = 2048;
+    const int kv_len = time ? 13000 : 5000, queries = time ? 2048 : 19;
+    std::mt19937 gen(7);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    const std::size_t cells = static_cast<std::size_t>(kv_len) * k_d;
+    std::vector<int8_t> k(cells), v(cells);
+    std::vector<uint16_t> aux(static_cast<std::size_t>(kv_len) * 2 * k_groups);
+    for (auto& x : k) x = static_cast<int8_t>(static_cast<int>(gen() % 255u) - 127);
+    for (auto& x : v) x = static_cast<int8_t>(static_cast<int>(gen() % 255u) - 127);
+    std::vector<double> scale(aux.size());
+    for (std::size_t i = 0; i < aux.size(); ++i) {
+        const int m = 1024 + static_cast<int>(gen() % 1024u);  // f16: m * 2^-18, 0.004 to 0.008
+        aux[i] = static_cast<uint16_t>((7u << 10) | static_cast<uint32_t>(m - 1024));
+        scale[i] = std::ldexp(static_cast<double>(m), -18);
+    }
+    std::vector<uint16_t> q(static_cast<std::size_t>(queries) * k_heads * k_d);
+    for (std::size_t i = 0; i < q.size(); ++i) q[i] = f32_to_bf16(normal(gen) * (i / k_d % 3 == 0 ? 4.0f : 0.7f));
+    std::vector<int32_t> selected(static_cast<std::size_t>(queries) * k_top);
+    for (int i = 0; i < queries; ++i) {
+        const int step = i % 5 + 1, first = static_cast<int>(gen() % 100u);
+        for (int j = 0; j < k_top; ++j) {
+            const int t = (first + j * step) % kv_len;
+            selected[static_cast<std::size_t>(i) * k_top + j] = j < kv_len && !(i == 3 && j >= 700) && j % 41 != 40 ? t : -1;
+        }
+        if (step == 5) {  // 2,048 steps of 5 go round twice: no token twice
+            for (int j = 0; j < k_top; ++j) selected[static_cast<std::size_t>(i) * k_top + j] = kv_len - 1 - j;
+        }
+        if (step == 3 || step == 4) {
+            for (int j = kv_len / step; j < k_top; ++j) selected[static_cast<std::size_t>(i) * k_top + j] = -1;
+        }
+    }
+    const auto up = [&](const auto& h) {
+        cuda::DeviceBuffer d(h.size() * sizeof(h[0]));
+        CUDA_CHECK(cudaMemcpy(d.data(), h.data(), h.size() * sizeof(h[0]), cudaMemcpyHostToDevice));
+        return d;
+    };
+    auto d_k = up(k), d_v = up(v), d_aux = up(aux), d_q = up(q), d_sel = up(selected);
+    cuda::DeviceBuffer d_out(q.size() * 2);
+    attn::GqaPrefill a{};
+    a.q = d_q.data(), a.k_cache = d_k.data(), a.v_cache = d_v.data(), a.aux_cache = d_aux.data(), a.out = d_out.data();
+    a.format = kv::Format::int8;
+    a.tokens = queries, a.pos0 = kv_len - queries, a.kv_len = kv_len;
+    a.selected_blocks = static_cast<const int32_t*>(d_sel.data()), a.top_blocks = k_top, a.compress_ratio = 1;
+    a.shape = {k_heads, 1, k_d};
+    double err[2] = {};
+    const auto q32 = from_bf16_vec(q);
+    std::vector<float> got[2];
+    for (const int old : {0, 1}) {
+        a.cc = old != 0 ? 80 : 0;
+        attn::gqa_prefill(a, gpu.stream.get());
+        gpu.sync();
+        got[old] = from_bf16_vec(download<uint16_t>(d_out, q.size()));
+        if (time) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 5; ++i) attn::gqa_prefill(a, gpu.stream.get());
+            gpu.sync();
+            std::printf("  sparse attention, %d tokens: %s %.2f ms\n", queries, old != 0 ? "before" : "now",
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5);
+        }
+    }
+    if (time) return;
+    double size = 0.0;
+    for (int i = 0; i < queries; ++i) {
+        for (int h = 0; h < k_heads; ++h) {
+            const std::size_t at = (static_cast<std::size_t>(i) * k_heads + h) * k_d;
+            std::vector<double> score(k_top, -1e300), want(k_d, 0.0);
+            double top = -1e300, sum = 0.0;
+            for (int j = 0; j < k_top; ++j) {
+                const int t = selected[static_cast<std::size_t>(i) * k_top + j];
+                if (t < 0) continue;
+                double dot = 0.0;
+                for (int c = 0; c < k_d; ++c) dot += static_cast<double>(q32[at + c]) * static_cast<double>(k[static_cast<std::size_t>(t) * k_d + c]) * scale[static_cast<std::size_t>(t) * 16 + c / 32];
+                score[j] = dot / 16.0;
+                top = std::max(top, score[j]);
+            }
+            for (int j = 0; j < k_top; ++j) {
+                const int t = selected[static_cast<std::size_t>(i) * k_top + j];
+                if (t < 0) continue;
+                const double w = std::exp(score[j] - top);
+                sum += w;
+                for (int c = 0; c < k_d; ++c) want[c] += w * v[static_cast<std::size_t>(t) * k_d + c] * scale[static_cast<std::size_t>(t) * 16 + 8 + c / 32];
+            }
+            for (int c = 0; c < k_d; ++c) {
+                const double x = want[c] / sum;
+                size += x * x;
+                for (const int old : {0, 1}) err[old] += (got[old][at + c] - x) * (got[old][at + c] - x);
+            }
+        }
+    }
+    std::printf("  sparse attention in blocks of one: error %.2e, before %.2e\n", std::sqrt(err[0] / size), std::sqrt(err[1] / size));
+    SEPPIA_TEST_CHECK(std::sqrt(err[0] / size) < 4e-3);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool fast_mode = false;
     bool bench_mode = false;
+    bool scores_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
         if (std::strcmp(argv[i], "--bench") == 0) bench_mode = true;
+        if (std::strcmp(argv[i], "--scores") == 0) scores_only = true;
     }
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_nemochonk_gdp", [&] {
         GpuContext gpu;
+        if (scores_only) {
+            test_qsa_scores(gpu, 448, bench_mode);
+            return;
+        }
         if (bench_mode) {
+            test_sparse_attention_one_sm70(gpu, true);
+            test_qsa_scores(gpu, 448, true);
             bench_gdp_prefill_and_decode(gpu.stream.get());
             return;
         }
@@ -1803,6 +2010,8 @@ int main(int argc, char** argv) {
         test_gdp_prefill_exact_fp32_parity(fast_mode, gpu.stream.get());
         test_aux_kernels(gpu.stream.get());
         test_nemochonk_dsa_indexer_2048(gpu, 447);
+        test_qsa_scores(gpu, 448, false);
+        test_sparse_attention_one_sm70(gpu, false);
         test_pass2_fused_wide_res_gdp_and_q8(gpu.stream.get());
     });
 }

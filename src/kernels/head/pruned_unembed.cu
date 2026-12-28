@@ -7,6 +7,7 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/topk.cuh"
+#include "kernels/common/sm70.cuh"
 #include "kernels/dense/s8tc_tiles.cuh"
 #include "kernels/dense/weight_tile.cuh"
 
@@ -100,10 +101,14 @@ ScratchView bind_view(const Workspace& ws, int max_m, int rows) {
 __device__ __forceinline__ void mma_m16n8k256_b1_xor(int32_t (&d)[4], const uint32_t (&a)[4],
                                                      uint32_t b0, uint32_t b1) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
+#if SEPPIA_SM70_SHIMS
+    sm70::mma_m16n8<sm70::DotXorPopc>(d, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.xor.popc "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 #else
     (void)d;
     (void)a;
@@ -115,10 +120,14 @@ __device__ __forceinline__ void mma_m16n8k256_b1_xor(int32_t (&d)[4], const uint
 // mma.m16n8k32 lane map: d[0..3] = (g, g+8) x (2*t, 2*t+1); a=4x(4xs8), b=2x(4xs8).
 __device__ __forceinline__ void mma_m16n8k32_s8(int32_t (&d)[4], const uint32_t (&a)[4],
                                                 uint32_t b0, uint32_t b1) {
+#if SEPPIA_SM70_SHIMS
+    sm70::mma_m16n8<sm70::DotS8>(d, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ uint32_t unpack_4bits_to_s8x4(uint32_t word, int shift) {

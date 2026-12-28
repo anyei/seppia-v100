@@ -1,4 +1,5 @@
 #include "kernels/blas/blas.h"
+#include "kernels/blas/bf16_gemm_sm70.h"
 
 #include "core/cuda_check.h"
 #include "core/check.h"
@@ -850,6 +851,26 @@ void prewarm(int device_id, Stream stream) {
 bool try_bf16_gemm(const void* x, int ldx, const void* w, int ldw, void* y, int ldy, bool y_f32,
                    int m, int n, int k, void* workspace, std::size_t workspace_bytes, Stream stream,
                    bool trans_w, gpu::PrefillGemmPath path, int sms) {
+    // Below sm_80 cuBLASLt has no bf16 tensor cores to use; the f16 ones are faster. Tiny shapes gain nothing.
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    if (trans_w && static_cast<int64_t>(m) * n >= 128 * 64 && device_cc(device) < 80 &&
+        bf16_gemm_sm70(Bf16GemmSm70{.x = x,
+                                    .ldx = ldx,
+                                    .w = w,
+                                    .ldw = ldw,
+                                    .y = y,
+                                    .ldy = ldy,
+                                    .y_f32 = y_f32,
+                                    .m = m,
+                                    .n = n,
+                                    .k = k,
+                                    .workspace = workspace,
+                                    .workspace_bytes = workspace_bytes,
+                                    .sms = sms},
+                       stream)) {
+        return true;
+    }
     return run_gemm(Gemm{.w = w,
                          .x = x,
                          .y = y,

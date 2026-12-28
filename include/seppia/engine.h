@@ -31,11 +31,13 @@ enum class ResizePolicy : uint8_t {
     area_u8 = 0,
     max_side_deferred_f32 = 1,
     smart_resize_deferred = 2,
+    pad_bicubic_u8 = 3,  // one size for the whole picture, gray bars where the shape does not fit; done while decoding
 };
 
 enum class AlphaBg : uint8_t {
     checkerboard = 0,
     white = 1,
+    ignore = 2,  // the colours as they are stored
 };
 
 struct GridDims {
@@ -78,6 +80,7 @@ struct GridSpec {
     int max_side_px = 0;
     ResizePolicy resize_policy = ResizePolicy::area_u8;
     AlphaBg alpha_bg = AlphaBg::checkerboard;
+    int patch_px = 0;  // pad_bicubic_u8: both sides are a multiple of this
 
     constexpr GridDims dims(int height_px, int width_px) const noexcept {
         if (height_px <= 0 || width_px <= 0 || row_extra_tokens < 0 || image_extra_tokens < 0) return {};
@@ -466,7 +469,7 @@ struct Options {
     int device_index = 0;
     bool use_cuda_graphs = true;
     bool strict_fastpath = false;
-    bool use_pruned_unembed = true;
+    std::optional<bool> use_pruned_unembed;  // not set: on where the card has the 1-bit instruction (sm_80 and newer)
     bool kv_grow = true;
     gpu::KvResidentMode kv_resident_mode = gpu::KvResidentMode::auto_pick;
     int kv_resident_tokens = 0;

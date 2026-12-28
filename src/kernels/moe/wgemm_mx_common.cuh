@@ -5,6 +5,7 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/common/quant_blocks.cuh"
+#include "kernels/common/sm70.cuh"
 #include "kernels/moe/wgemm_common.cuh"
 
 #include <cstddef>
@@ -32,9 +33,13 @@ __device__ __forceinline__ uint32_t swizzle_128(int row, int chunk) {
 
 __device__ __forceinline__ void cp_async4_z_u32(uint32_t smem_dst, const void* gmem_src,
                                                 int src_bytes) {
+#if SEPPIA_SM70_SHIMS
+    sm70::cp<4>(smem_dst, gmem_src, src_bytes);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
                  :: "r"(smem_dst), "l"(gmem_src), "r"(src_bytes)
                  : "memory");
+#endif
 }
 
 __device__ __forceinline__ void amax_to_ue8m0(float amax, float inv_max_code, uint8_t& ue8m0,

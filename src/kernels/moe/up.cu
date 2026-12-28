@@ -1,5 +1,7 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "kernels/moe/slots_kq_sm70.h"
+#include "kernels/moe/up_kq_sm70.h"
 #include "core/perf.h"
 #include "kernels/moe/up_fast.cuh"
 
@@ -179,6 +181,8 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
     if constexpr (kH == 2048 && kI == 512 && kExperts == 256) {
         if (is_kquant_fast_format(fmt) && expert.w13_factor == nullptr && delta_gu == nullptr &&
             swiglu_limit <= 0.0f) {
+            const Shape shape{kH, kI, kExperts, k_topk, k_softcap, swiglu_limit};
+            if (detail::up_kq_sm70(x_bf16, m, idx, expert, out_bf16, policy, shape, delta_gu, stream)) return;
             detail::up_kquant(x_bf16, m, idx, expert, out_bf16, policy, split, k_softcap,
                               evict_first, enable_pdl, stream);
             return;
@@ -539,6 +543,7 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
             });
             return;
         case UpPath::runtime:
+            if (detail::up_slots_sm70(x_bf16, m, idx, expert, out_bf16, policy, shape, delta_gu, stream)) return;
             if (detail::is_accelerated_decode_moe_fmt(expert.w13_format) && delta_gu == nullptr) {
                 perf::state().note("moe_up_runtime_fallback",
                                    "accelerated MoE format fell back to runtime decode kernel");

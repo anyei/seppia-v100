@@ -18,13 +18,13 @@ namespace {
 
 constexpr std::size_t k_prefetch_ahead_bytes = 272;
 
+// Same order of additions as hsum4_ps, so that a row's result does not depend on how the rows were grouped.
 inline float hsum_ps(__m256 v) noexcept {
     const __m128 lo = _mm256_castps256_ps128(v);
     const __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s = _mm_add_ps(lo, hi);
-    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
-    return _mm_cvtss_f32(s);
+    __m128 s = _mm_hadd_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
 }
 
 inline void hsum4_ps(__m256 a0, __m256 a1, __m256 a2, __m256 a3, float* dst) noexcept {
@@ -59,6 +59,7 @@ void matvec_avx2_nt1(const uint8_t* w_base, int row_begin, int row_end, int nblo
     const __m128i mask = _mm_set1_epi8(0x0F);
 
     int r = row_begin;
+    const std::size_t ahead = 4 * row_bytes;  // the rows of the next round: the hardware prefetcher restarts at every row
     for (; r + 3 < row_end; r += 4) {
         const uint8_t* w0 = w_base + static_cast<std::size_t>(r) * row_bytes;
         const uint8_t* w1 = w0 + row_bytes;
@@ -70,13 +71,13 @@ void matvec_avx2_nt1(const uint8_t* w_base, int row_begin, int row_end, int nblo
         __m256 acc3 = _mm256_setzero_ps();
         for (int b = 0; b < nblocks; ++b) {
             const std::size_t boff = static_cast<std::size_t>(b) * k_mxfp4_block_bytes;
-            _mm_prefetch(reinterpret_cast<const char*>(w0 + boff + k_prefetch_ahead_bytes),
+            _mm_prefetch(reinterpret_cast<const char*>(w0 + boff + ahead),
                          _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(w1 + boff + k_prefetch_ahead_bytes),
+            _mm_prefetch(reinterpret_cast<const char*>(w1 + boff + ahead),
                          _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(w2 + boff + k_prefetch_ahead_bytes),
+            _mm_prefetch(reinterpret_cast<const char*>(w2 + boff + ahead),
                          _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(w3 + boff + k_prefetch_ahead_bytes),
+            _mm_prefetch(reinterpret_cast<const char*>(w3 + boff + ahead),
                          _MM_HINT_T0);
             const float* xp = x_f32 + static_cast<std::size_t>(b) * k_mxfp4_qk;
             const __m256 x0 = _mm256_loadu_ps(xp);
@@ -130,96 +131,79 @@ void matvec_avx2_nt1(const uint8_t* w_base, int row_begin, int row_end, int nblo
     }
 }
 
-template <int kSubNt>
-void matvec_avx2_multi(const uint8_t* w_base, int row_begin, int row_end, int cols, int nblocks,
-                       std::size_t row_bytes, const float* x_tile, float* y_tile,
-                       int y_stride) noexcept {
+// Many tokens: the arithmetic of dot_mxfp4_block_nt1 in the same order, so a token has the same bits alone and in any
+// batch. The weights of a few rows are unpacked once, k_cut values at a time so that they stay in L1.
+constexpr int k_cut = 256;
+constexpr int k_cut_rows = 8;
+constexpr int k_cut_tokens = 32;
+constexpr int k_unpacked = k_mxfp4_qk + 8;  // a block's 32 values, then its scale eight times
+constexpr int k_row_stride = k_cut / k_mxfp4_qk * k_unpacked;
+
+inline void unpack_rows(const uint8_t* w, int rows, int blocks, std::size_t row_bytes, float* dst) noexcept {
     const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(k_mxfp4_s8_lut));
     const __m128i mask = _mm_set1_epi8(0x0F);
-
-    int r = row_begin;
-    for (; r + 1 < row_end; r += 2) {
-        const uint8_t* w0 = w_base + static_cast<std::size_t>(r) * row_bytes;
-        const uint8_t* w1 = w0 + row_bytes;
-        __m256 acc0[kSubNt];
-        __m256 acc1[kSubNt];
-        for (int dt = 0; dt < kSubNt; ++dt) {
-            acc0[dt] = _mm256_setzero_ps();
-            acc1[dt] = _mm256_setzero_ps();
-        }
-        for (int b = 0; b < nblocks; ++b) {
-            const std::size_t boff = static_cast<std::size_t>(b) * k_mxfp4_block_bytes;
-            _mm_prefetch(reinterpret_cast<const char*>(w0 + boff + k_prefetch_ahead_bytes),
-                         _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(w1 + boff + k_prefetch_ahead_bytes),
-                         _MM_HINT_T0);
-            const uint8_t* blk0 = w0 + boff;
-            const uint8_t* blk1 = w1 + boff;
-            const __m256 sc0 = _mm256_set1_ps(k_e8m0_half_lut[blk0[0]]);
-            const __m256 sc1 = _mm256_set1_ps(k_e8m0_half_lut[blk1[0]]);
-            const __m128i raw0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk0 + 1));
-            const __m128i raw1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk1 + 1));
-            const __m128i lo0 = _mm_shuffle_epi8(lut, _mm_and_si128(raw0, mask));
-            const __m128i hi0 =
-                _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw0, 4), mask));
-            const __m128i lo1 = _mm_shuffle_epi8(lut, _mm_and_si128(raw1, mask));
-            const __m128i hi1 =
-                _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw1, 4), mask));
-            const std::size_t x_off = static_cast<std::size_t>(b) * k_mxfp4_qk;
-
-            auto fma_quarter = [&](__m128i q0, __m128i q1, std::size_t q_off) noexcept {
-                const __m256 wv0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0)), sc0);
-                const __m256 wv1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1)), sc1);
-                for (int dt = 0; dt < kSubNt; ++dt) {
-                    const __m256 xv = _mm256_loadu_ps(
-                        x_tile + static_cast<std::size_t>(dt) * cols + x_off + q_off);
-                    acc0[dt] = _mm256_fmadd_ps(wv0, xv, acc0[dt]);
-                    acc1[dt] = _mm256_fmadd_ps(wv1, xv, acc1[dt]);
-                }
-            };
-            fma_quarter(lo0, lo1, 0);
-            fma_quarter(_mm_srli_si128(lo0, 8), _mm_srli_si128(lo1, 8), 8);
-            fma_quarter(hi0, hi1, 16);
-            fma_quarter(_mm_srli_si128(hi0, 8), _mm_srli_si128(hi1, 8), 24);
-        }
-        const int lr = r - row_begin;
-        for (int dt = 0; dt < kSubNt; ++dt) {
-            y_tile[static_cast<std::size_t>(dt) * y_stride + lr] = hsum_ps(acc0[dt]);
-            y_tile[static_cast<std::size_t>(dt) * y_stride + lr + 1] = hsum_ps(acc1[dt]);
+    const std::size_t ahead = k_cut_rows * row_bytes;  // the rows of the next round
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* p = w + static_cast<std::size_t>(r) * row_bytes;
+        float* d = dst + r * k_row_stride;
+        for (int b = 0; b < blocks; ++b, p += k_mxfp4_block_bytes, d += k_unpacked) {
+            _mm_prefetch(reinterpret_cast<const char*>(p + ahead), _MM_HINT_T0);
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 1));
+            const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask));
+            const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), mask));
+            _mm256_store_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)));
+            _mm256_store_ps(d + 8, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))));
+            _mm256_store_ps(d + 16, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)));
+            _mm256_store_ps(d + 24, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))));
+            _mm256_store_ps(d + 32, _mm256_broadcast_ss(&k_e8m0_half_lut[p[0]]));
         }
     }
-    for (; r < row_end; ++r) {
-        const uint8_t* w0 = w_base + static_cast<std::size_t>(r) * row_bytes;
-        __m256 acc0[kSubNt];
-        for (int dt = 0; dt < kSubNt; ++dt) acc0[dt] = _mm256_setzero_ps();
-        for (int b = 0; b < nblocks; ++b) {
-            const std::size_t boff = static_cast<std::size_t>(b) * k_mxfp4_block_bytes;
-            _mm_prefetch(reinterpret_cast<const char*>(w0 + boff + k_prefetch_ahead_bytes),
-                         _MM_HINT_T0);
-            const uint8_t* blk0 = w0 + boff;
-            const __m256 sc0 = _mm256_set1_ps(k_e8m0_half_lut[blk0[0]]);
-            const __m128i raw0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk0 + 1));
-            const __m128i lo0 = _mm_shuffle_epi8(lut, _mm_and_si128(raw0, mask));
-            const __m128i hi0 =
-                _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw0, 4), mask));
-            const std::size_t x_off = static_cast<std::size_t>(b) * k_mxfp4_qk;
+}
 
-            auto fma_quarter = [&](__m128i q0, std::size_t q_off) noexcept {
-                const __m256 wv0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0)), sc0);
-                for (int dt = 0; dt < kSubNt; ++dt) {
-                    const __m256 xv = _mm256_loadu_ps(
-                        x_tile + static_cast<std::size_t>(dt) * cols + x_off + q_off);
-                    acc0[dt] = _mm256_fmadd_ps(wv0, xv, acc0[dt]);
-                }
-            };
-            fma_quarter(lo0, 0);
-            fma_quarter(_mm_srli_si128(lo0, 8), 8);
-            fma_quarter(hi0, 16);
-            fma_quarter(_mm_srli_si128(hi0, 8), 24);
+// R rows times one token, added to the eight running sums of every row.
+template <int R>
+inline void add_blocks(const float* w, const float* x, int blocks, __m256* sums) noexcept {
+    __m256 acc[R];
+#pragma GCC unroll 8
+    for (int r = 0; r < R; ++r) acc[r] = sums[r];
+    for (int b = 0; b < blocks; ++b, x += k_mxfp4_qk, w += k_unpacked) {
+        const __m256 x0 = _mm256_loadu_ps(x), x1 = _mm256_loadu_ps(x + 8);
+        const __m256 x2 = _mm256_loadu_ps(x + 16), x3 = _mm256_loadu_ps(x + 24);
+#pragma GCC unroll 8
+        for (int r = 0; r < R; ++r) {
+            const float* const v = w + r * k_row_stride;
+            const __m256 b0 = _mm256_fmadd_ps(x1, _mm256_load_ps(v + 8), _mm256_mul_ps(x0, _mm256_load_ps(v)));
+            const __m256 b1 = _mm256_fmadd_ps(x3, _mm256_load_ps(v + 24), _mm256_mul_ps(x2, _mm256_load_ps(v + 16)));
+            acc[r] = _mm256_fmadd_ps(_mm256_add_ps(b0, b1), _mm256_load_ps(v + 32), acc[r]);
         }
-        const int lr = r - row_begin;
-        for (int dt = 0; dt < kSubNt; ++dt) {
-            y_tile[static_cast<std::size_t>(dt) * y_stride + lr] = hsum_ps(acc0[dt]);
+    }
+#pragma GCC unroll 8
+    for (int r = 0; r < R; ++r) sums[r] = acc[r];
+}
+
+void matvec_cut(const uint8_t* w_base, int row_begin, int row_end, int cols, const float* const* x, int nt,
+                float* const* y) noexcept {
+    const std::size_t row_bytes = static_cast<std::size_t>(cols / k_mxfp4_qk) * k_mxfp4_block_bytes;
+    alignas(64) float w[k_cut_rows * k_row_stride];
+    __m256 sums[k_cut_tokens][k_cut_rows];
+    for (int r = row_begin; r < row_end; r += k_cut_rows) {
+        const int rows = std::min(k_cut_rows, row_end - r);
+        for (int t = 0; t < nt; ++t) std::fill_n(sums[t], k_cut_rows, _mm256_setzero_ps());
+        const uint8_t* const wr = w_base + static_cast<std::size_t>(r) * row_bytes;
+        for (int at = 0; at < cols; at += k_cut) {
+            const int blocks = std::min(k_cut, cols - at) / k_mxfp4_qk;
+            unpack_rows(wr + static_cast<std::size_t>(at / k_mxfp4_qk) * k_mxfp4_block_bytes, rows, blocks, row_bytes, w);
+            for (int t = 0; t < nt; ++t) {
+                if (rows == k_cut_rows) {
+                    add_blocks<k_cut_rows>(w, x[t] + at, blocks, sums[t]);
+                } else {
+                    for (int q = 0; q < rows; ++q) add_blocks<1>(w + q * k_row_stride, x[t] + at, blocks, sums[t] + q);
+                }
+            }
+        }
+        for (int t = 0; t < nt; ++t) {
+            float* const to = y[t] + (r - row_begin);
+            for (int q = 0; q < rows; ++q) to[q] = hsum_ps(sums[t][q]);
         }
     }
 }
@@ -372,30 +356,30 @@ inline void prefetch_col_lines(const uint8_t* ptr, int bytes) noexcept {
 
 }  // namespace
 
+void mxfp4_rows_avx2(const uint8_t* w_base, int row_begin, int row_end, int cols, const float* const* x, int nt,
+                     float* const* y) noexcept {
+    const int nblocks = cols / k_mxfp4_qk;
+    for (int t = 0; t < nt; t += k_cut_tokens) {
+        const int n = std::min(k_cut_tokens, nt - t);
+        if (n > 1) {
+            matvec_cut(w_base, row_begin, row_end, cols, x + t, n, y + t);
+        } else {
+            matvec_avx2_nt1(w_base, row_begin, row_end, nblocks, static_cast<std::size_t>(nblocks) * k_mxfp4_block_bytes, x[t], y[t]);
+        }
+    }
+}
+
 void mxfp4_matvec_avx2(const uint8_t* w_base, int row_begin, int row_end, int cols,
                        const float* x_f32, int nt, float* y_out, int y_stride) noexcept {
-    const int nblocks = cols / k_mxfp4_qk;
-    const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * k_mxfp4_block_bytes;
-    if (nt == 1) {
-        matvec_avx2_nt1(w_base, row_begin, row_end, nblocks, row_bytes, x_f32, y_out);
-        return;
-    }
-    for (int t0 = 0; t0 < nt; t0 += 4) {
-        const int sub_nt = std::min(4, nt - t0);
-        const float* x_tile = x_f32 + static_cast<std::size_t>(t0) * cols;
-        float* y_tile = y_out + static_cast<std::size_t>(t0) * y_stride;
-        if (sub_nt == 1) {
-            matvec_avx2_nt1(w_base, row_begin, row_end, nblocks, row_bytes, x_tile, y_tile);
-        } else if (sub_nt == 2) {
-            matvec_avx2_multi<2>(w_base, row_begin, row_end, cols, nblocks, row_bytes, x_tile,
-                                 y_tile, y_stride);
-        } else if (sub_nt == 3) {
-            matvec_avx2_multi<3>(w_base, row_begin, row_end, cols, nblocks, row_bytes, x_tile,
-                                 y_tile, y_stride);
-        } else {
-            matvec_avx2_multi<4>(w_base, row_begin, row_end, cols, nblocks, row_bytes, x_tile,
-                                 y_tile, y_stride);
+    const float* x[k_cut_tokens];
+    float* y[k_cut_tokens];
+    for (int t0 = 0; t0 < nt; t0 += k_cut_tokens) {
+        const int n = std::min(k_cut_tokens, nt - t0);
+        for (int t = 0; t < n; ++t) {
+            x[t] = x_f32 + static_cast<std::size_t>(t0 + t) * cols;
+            y[t] = y_out + static_cast<std::size_t>(t0 + t) * y_stride;
         }
+        mxfp4_rows_avx2(w_base, row_begin, row_end, cols, x, n, y);
     }
 }
 
@@ -445,9 +429,11 @@ void eval_up_act_row_avx2(kernels::UpActMode mode, const float* gate, const floa
                 _mm256_permute4x64_pd(_mm256_castps_pd(u_shuf), _MM_SHUFFLE(3, 1, 2, 0)));
             _mm256_storeu_ps(dst + c, eval_gated_vec(g, u, is_softcap, swiglu_limit));
         }
-        for (; c < count; ++c) {
-            dst[c] = round_bf16_scalar(eval_up_act_host(
-                mode, gate[2 * c], gate[2 * c + 1], swiglu_limit, act_clamp));
+        if (c < count) {  // the same formula for the last values, so that the rows may be cut anywhere
+            alignas(32) float gu[16]{}, y[8];
+            std::copy_n(gate + static_cast<std::size_t>(2 * c), 2 * (count - c), gu);
+            eval_up_act_row_avx2(mode, gu, nullptr, 8, swiglu_limit, act_clamp, y);
+            std::copy_n(y, count - c, dst + c);
         }
         return;
     }
@@ -457,8 +443,12 @@ void eval_up_act_row_avx2(kernels::UpActMode mode, const float* gate, const floa
         const __m256 u = _mm256_loadu_ps(up + c);
         _mm256_storeu_ps(dst + c, eval_gated_vec(g, u, is_softcap, swiglu_limit));
     }
-    for (; c < count; ++c) {
-        dst[c] = round_bf16_scalar(eval_up_act_host(mode, gate[c], up[c], swiglu_limit, act_clamp));
+    if (c < count) {
+        alignas(32) float g[8]{}, u[8]{}, y[8];
+        std::copy_n(gate + c, count - c, g);
+        std::copy_n(up + c, count - c, u);
+        _mm256_store_ps(y, eval_gated_vec(_mm256_load_ps(g), _mm256_load_ps(u), is_softcap, swiglu_limit));
+        std::copy_n(y, count - c, dst + c);
     }
 }
 

@@ -265,6 +265,15 @@ std::string sse_event_frame(std::string_view event, const Json& payload) {
     return out;
 }
 
+ApiProtocol protocol_for_path(std::string_view path) noexcept {
+    if (path == "/v1/messages" || path == "/v1/messages/count_tokens") {
+        return ApiProtocol::anthropic_messages;
+    }
+    if (path == "/v1/responses") return ApiProtocol::openai_responses;
+    if (path == "/v1/completions") return ApiProtocol::legacy_completions;
+    return ApiProtocol::chat_completions;
+}
+
 Json protocol_error_body(ApiProtocol protocol, int status, std::string_view message,
                          const std::optional<std::string>& param) {
     if (protocol == ApiProtocol::anthropic_messages) {

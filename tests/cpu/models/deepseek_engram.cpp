@@ -6,6 +6,7 @@
 #include "test_support.h"
 #include "text/unicode.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -185,6 +186,7 @@ void test_engram_storage_formats_and_async_u64_prefetch() {
     SEPPIA_TEST_EQ(engram_storage_row_bytes(weights::Storage::u8, 256), std::size_t{264});
     SEPPIA_TEST_EQ(engram_storage_row_bytes(weights::Storage::iq4_nl, 256), std::size_t{144});
     SEPPIA_TEST_EQ(engram_storage_row_bytes(weights::Storage::bf16, 256), std::size_t{512});
+    SEPPIA_TEST_EQ(engram_storage_row_bytes(weights::Storage::q8_0, 256), std::size_t{272});
 
     constexpr uint64_t k_rows = 512;
     constexpr std::size_t k_rb = 264;
@@ -365,9 +367,81 @@ void test_engram_corrupt_bundle_and_noexcept_guards() {
     }
 }
 
+// Rows read ahead are those the layer would read itself, whatever the pieces, the order and the threads.
+void test_reader_equals_reading_in_place() {
+    EngramHashConfig cfg{};
+    cfg.vocab_size = 1024;
+    cfg.vocab_base = 64;
+    std::vector<EngramParams> params;
+    std::vector<std::vector<std::byte>> raw;
+    std::vector<EngramHostTable> hosts(2);
+    for (int t = 0; t < 2; ++t) {
+        cfg.layer_id = t == 0 ? 1 : 14;
+        cfg.layer_ordinal = t;
+        params.push_back(EngramParams::build(cfg));
+        const std::size_t rb = engram_storage_row_bytes(weights::Storage::bf16, cfg.head_dim);
+        raw.emplace_back(static_cast<std::size_t>(params.back().total_rows) * rb);
+        for (std::size_t i = 0; i < raw.back().size(); ++i) raw.back()[i] = static_cast<std::byte>((i * 2654435761u + t) >> 13);
+    }
+    for (std::size_t t = 0; t < 2; ++t) hosts[t].bind_memory_view(params[t], raw[t].data(), params[t].total_rows, weights::Storage::bf16);
+    std::vector<int32_t> toks(1500);
+    for (std::size_t i = 0; i < toks.size(); ++i) toks[i] = i % 97 == 5 ? k_image_token_id : static_cast<int32_t>((i * 7919) % 1024);
+    const std::vector<int32_t> before = {3, 1, 4, 1, 5, 9, 2, 6};
+    const std::vector<EngramReader::Table> tables = {{1, &hosts[0]}, {14, &hosts[1]}};
+    const auto in_place = [&](std::size_t t, int begin, int n) {
+        std::vector<int32_t> all(before);
+        all.insert(all.end(), toks.begin(), toks.end());
+        const std::span<const int32_t> a(all);
+        std::vector<uint64_t> ids(static_cast<std::size_t>(n) * static_cast<std::size_t>(params[t].total_heads));
+        hash_engram_tokens(params[t], a.subspan(before.size() + static_cast<std::size_t>(begin), static_cast<std::size_t>(n)),
+                           a.first(before.size() + static_cast<std::size_t>(begin)), ids);
+        std::vector<std::byte> r(ids.size() * hosts[t].row_bytes());
+        hosts[t].gather_rows(ids, r.data());
+        return r;
+    };
+    constexpr int span = 600, piece = 256;
+    for (const int ahead : {1, 3, 64}) {
+        for (const int threads : {1, 4}) {
+            for (const int skip : {0, 3}) {  // every third piece is not asked for
+                EngramReader reader(tables, toks, before, span, piece, threads, ahead);
+                int k = 0;
+                for (int s = 0; s < 1500; s += span) {
+                    const int end = std::min(1500, s + span);
+                    for (std::size_t t = 0; t < 2; ++t) {
+                        for (int b = s; b < end; b += piece) {
+                            if (skip > 0 && ++k % skip == 0) continue;
+                            const int n = std::min(piece, end - b);
+                            const std::vector<std::byte> want = in_place(t, b, n);
+                            std::vector<std::byte> got(want.size());
+                            SEPPIA_TEST_CHECK(reader.take(tables[t].layer, b, n, got.data()));
+                            SEPPIA_TEST_CHECK(got == want);
+                        }
+                    }
+                }
+                std::vector<std::byte> none(1);
+                SEPPIA_TEST_CHECK(!reader.take(1, 0, piece, none.data()));  // long past
+            }
+        }
+    }
+    {
+        EngramReader reader(tables, toks, before, span, piece, 2, 2);  // left in the middle
+        std::vector<std::byte> none(1);
+        SEPPIA_TEST_CHECK(!reader.take(1, 10, piece, none.data()));
+        SEPPIA_TEST_CHECK(!reader.take(2, 0, piece, none.data()));
+    }
+    {
+        EngramHostTable small;  // most rows are missing
+        small.bind_memory_view(params[0], raw[0].data(), 8, weights::Storage::bf16);
+        EngramReader reader({{1, &small}}, toks, before, span, piece);
+        std::vector<std::byte> r(static_cast<std::size_t>(piece) * static_cast<std::size_t>(params[0].total_heads) * small.row_bytes());
+        SEPPIA_TEST_THROWS((void)reader.take(1, 0, piece, r.data()), std::exception);
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_reader_equals_reading_in_place();
     test_normalize_and_primes();
     test_dead_image_isolation_and_incremental_parity();
     test_direct_vs_ram_and_mt_concurrency();

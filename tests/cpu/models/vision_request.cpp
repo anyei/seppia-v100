@@ -111,40 +111,50 @@ void test_grids() {
     }
 }
 
-void test_deepseek_trace() {
-    for (int h = 1; h <= 171; ++h) {
-        for (int w = 1; w <= 171; ++w) {
-            for (std::size_t stage : {0u, 1u, 255u, 256u, 257u, 8192u}) {
-                const auto p = ds::plan_vision_image(ds::VisionConfig{}, 2304, stage, h, w);
-                const auto patches = static_cast<std::size_t>(((h + 13) / 14) * ((w + 13) / 14));
-                const auto rows = static_cast<std::size_t>((h + 41) / 42);
-                const auto cols = static_cast<std::size_t>((w + 41) / 42);
-                const auto n = rows * cols;
-                std::size_t offset = 0;
-                const auto expect = [&](std::size_t actual, std::size_t size) {
-                    SEPPIA_TEST_EQ(actual, offset);
-                    offset += aligned(size);
+void test_deepseek_plan() {
+    const ds::VisionConfig cfg{};
+    const auto layout = ds::plan_vision_weights(cfg, 5120);
+    for (int h = 1; h <= 1400; h += 23) {
+        for (int w = 1; w <= 1400; w += 29) {
+            for (const vh::StagePlan& stage : {vh::StagePlan{}, layout.stage()}) {
+                const auto p = ds::plan_vision_image(cfg, 5120, stage, h, w);
+                const int patches = ((h + 13) / 14) * ((w + 13) / 14);
+                const int rows = (h + 41) / 42;
+                const int cols = (w + 41) / 42;
+                SEPPIA_TEST_EQ(p.n_patches, patches);
+                SEPPIA_TEST_EQ(p.tokens, rows * (cols + 1) + 2);
+                SEPPIA_TEST_EQ(p.out_bytes, static_cast<std::size_t>(p.tokens) * 5120 * 2);
+                const std::size_t n = patches, m = rows * cols, pad = p.seq_padded, part = p.chunk_patches;
+                SEPPIA_TEST_CHECK(pad >= n && pad < n + 64 && pad % 64 == 0);
+                const std::size_t slots = 2 * stage.slot_stride_bytes;
+                using Part = std::pair<std::size_t, std::size_t>;  // what is in use at the same time
+                const std::vector<Part> steps[] = {
+                    {{p.stage, slots}, {p.rgb, std::size_t(h) * w * 3}, {p.patches, n * 1176}, {p.first_chunk, part * 4096}},
+                    {{p.stage, slots}, {p.q, pad * 2048}, {p.k, pad * 2048}, {p.v, pad * 2048}, {p.attention, pad * 2048},
+                     {p.layer_chunk, part * 12288}},
+                    {{p.stage, slots}, {p.gate_up, part * 11264}, {p.activation, part * 5632}},
+                    {{p.stage, stage.total_bytes}, {p.epi_chunk, std::size_t(p.chunk_merged) * 20480}, {p.fc1, m * 10240},
+                     {p.fc2, m * 10240}, {p.out, p.out_bytes}},
                 };
-                expect(p.rgb, h * w * 3);
-                if (stage) expect(p.stage, stage);
-                expect(p.blas, 8u << 20);
-                expect(p.patches, patches * 14 * 14 * 3 * 2);
-                expect(p.hpos, patches * 4);
-                expect(p.wpos, patches * 4);
-                expect(p.x, patches * 2048);
-                expect(p.xn, patches * 2048);
-                expect(p.qkv, patches * 2048 * 3);
-                expect(p.attention, patches * 2048);
-                expect(p.gate_up, patches * 2816 * 4);
-                expect(p.activation, patches * 2816 * 2);
-                expect(p.merged, n * 9 * 2048);
-                expect(p.fc1, n * 2304 * 2);
-                expect(p.fc2, n * 2304 * 2);
-                SEPPIA_TEST_EQ(p.memory.temporary_bytes, offset);
-                SEPPIA_TEST_EQ(p.memory.output_bytes, (rows * (cols + 1) + 2) * 2304 * 2);
+                for (auto step : steps) {
+                    step.push_back({p.blas, vh::k_blas_ws_bytes});
+                    step.push_back({p.x, m * 9 * 2048});
+                    step.push_back({p.xn, n * 2048});
+                    std::sort(step.begin(), step.end());
+                    std::size_t end = 0;
+                    for (const auto& [at, bytes] : step) {
+                        if (bytes == 0) continue;
+                        SEPPIA_TEST_CHECK(at >= end && at % 256 == 0);
+                        end = at + bytes;
+                    }
+                    SEPPIA_TEST_CHECK(end <= p.work_bytes);
+                }
             }
         }
     }
+    // The largest picture DeepSeek's limit allows fits into the memory for prompts of 8,192 tokens.
+    const auto largest = ds::plan_vision_image(cfg, 5120, layout.stage(), 1 * 42, 1021 * 42);
+    SEPPIA_TEST_CHECK(largest.work_bytes <= std::size_t{8192} * 4 * 5120 * 2);
 }
 
 void assert_layout(const vh::TowerLayout& layout, std::size_t prologue, std::size_t layer,
@@ -180,9 +190,10 @@ void test_variable_towers() {
                     const auto mlp = aligned(2 * d * inter);
                     const auto final = aligned(2 * hidden * hidden);
                     const auto direct = ds::plan_vision_weights(deep, hidden);
-                    assert_layout(direct, patch, 2 * norm + aligned(6 * d * d) + self +
+                    assert_layout(direct, patch + norm, 3 * norm + aligned(12 * d) + aligned(6 * d * d) + self +
                                       aligned(4 * d * inter) + mlp, layers,
-                                  norm + aligned(18 * hidden * d) + final + 3 * aligned(2 * hidden));
+                                  norm + aligned(18 * hidden * d) + final + 3 * aligned(2 * hidden) +
+                                      2 * aligned(4 * hidden));
                     nc::VisionConfig nemo{};
                     nemo.num_layers = layers;
                     nemo.hidden = d;
@@ -253,7 +264,7 @@ void test_invalid_requests() {
         SEPPIA_TEST_THROWS((void)vh::tile_grid(bad, 3, 40, true), std::invalid_argument);
         SEPPIA_TEST_THROWS((void)vh::tile_grid(3, bad, 32, false), std::invalid_argument);
         SEPPIA_TEST_THROWS((void)vh::encode_grid({}, bad, 14, 2, 14), std::invalid_argument);
-        SEPPIA_TEST_THROWS((void)ds::plan_vision_image({}, 64, 0, bad, 2), std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)ds::plan_vision_image({}, 64, vh::StagePlan{}, bad, 2), std::invalid_argument);
         ds::VisionConfig deep{};
         deep.merge_size = bad;
         SEPPIA_TEST_THROWS((void)ds::plan_vision_weights(deep, 64), std::invalid_argument);
@@ -384,7 +395,7 @@ void test_vision_request() {
     test_explicit_floor();
     test_request_order();
     test_grids();
-    test_deepseek_trace();
+    test_deepseek_plan();
     test_variable_towers();
     test_mixed_muse_layers();
     test_invalid_requests();

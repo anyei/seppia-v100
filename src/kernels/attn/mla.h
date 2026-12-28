@@ -132,6 +132,9 @@ void compress_window_commit(const void* latent_bf16, int n_acc, const int32_t* n
 
 std::size_t dual_branch_decode_scratch_bytes(int batch, int q_heads) noexcept;
 
+// Up to this many tokens gain from split_scratch.
+int dual_branch_split_tokens() noexcept;
+
 void dual_branch_decode(const DualBranchArgs& args, Stream stream);
 
 void dual_branch_prefill(const DualBranchArgs& args, Stream stream);

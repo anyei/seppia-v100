@@ -1,4 +1,5 @@
 #include "image/image.h"
+#include "models/deepseek/arch.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -576,6 +577,35 @@ void test_high_compression_8192x8192_png_and_webp_bombs_rejected() {
     SEPPIA_TEST_THROWS((void)image::decode(medium_png, tight_bytes), image::Error);
 }
 
+// DeepSeek's image_processor.py: size, Pillow's bicubic, padding with 127, transparency ignored. The sums (FNV-1a) are of Pillow 13.0.0's bytes.
+void test_pad_bicubic_like_pillow(const fs::path& fixtures) {
+    struct Want {
+        const char* name;
+        int height_px, width_px;
+        std::uint64_t sum;
+    };
+    const Want wants[] = {
+        {"rgba_64x64.png", 546, 546, 0xa46be9418b1e2046ULL},
+        {"la_48x48.png", 546, 546, 0x10bd589da4aa937cULL},
+        {"noise_200x120.png", 434, 714, 0x6153a8c6fa803105ULL},
+        {"big_1720x1720.png", 1302, 1302, 0x8e62187d52d8c11aULL},
+        {"strip_40x1240.png", 3038, 98, 0x0b1e53e8e4fd9561ULL},
+        {"palette_trns_56x44.png", 490, 616, 0x11ffca060eb8eb2cULL},
+        {"medium_720x680.png", 686, 728, 0x46af41dc7158fe59ULL},
+    };
+    image::Limits limits{};
+    limits.grid = seppia::models::deepseek::k_vision_grid;
+    limits.tile_px = limits.grid.tile_px;
+    for (const Want& want : wants) {
+        const image::Image got = image::decode(read_bytes(fixtures / want.name), limits);
+        SEPPIA_TEST_EQ(got.height_px, want.height_px);
+        SEPPIA_TEST_EQ(got.width_px, want.width_px);
+        std::uint64_t sum = 1469598103934665603ULL;
+        for (const std::uint8_t b : got.rgb) sum = (sum ^ b) * 1099511628211ULL;
+        SEPPIA_TEST_EQ(sum, want.sum);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -588,6 +618,7 @@ int main() {
         test_fit();
         test_reduce(fixtures);
         test_fixtures(fixtures);
+        test_pad_bicubic_like_pillow(fixtures);
         test_identity();
         test_deferred_smart_resize();
         test_max_side_deferred_f32_resize_and_limits();

@@ -56,6 +56,9 @@ constexpr int gdn_layer_slot(int layer, int interval = k_full_interval) noexcept
     return interval > 0 ? (layer - (layer + 1) / interval) : 0;
 }
 
+// The 27B: plain feed-forward layers, width inter_size. shared_inter_size == 0 does not say so, it means the default width.
+constexpr bool has_dense_ffn(const ModelConfig& cfg) noexcept { return cfg.experts == 0; }
+
 constexpr int full_layer_count(const ModelConfig& cfg) noexcept {
     const int iv = cfg.full_attn_interval > 0 ? cfg.full_attn_interval : k_full_interval;
     return cfg.num_layers / iv;
@@ -198,13 +201,15 @@ inline FixedArenaLayout plan_fixed_arena(const ModelConfig& model, const gpu::Fa
         .split_down_nvfp4 = paths.moe_down_nvfp4 == gpu::MoeDownPath::split_k,
         .split_down_mxfp8 = paths.moe_down_mxfp8 == gpu::MoeDownPath::split_k,
     };
-    out.router_ws = kernels::dense::router_workspace_bytes(
-        kernels::dense::k_max_batch_decode_m, std::max(1, mshape.experts));
-    const int moe_ws_rows = std::max(rows, k_max_step_rows);
-    out.moe_ws = kernels::moe::workspace_bytes(mpol, moe_ws_rows, 0, mshape);
-    out.moe_ws.scratch_bytes =
-        std::max(out.moe_ws.scratch_bytes,
-                 kernels::moe::nvfp4_bf16tc_scratch_bytes(moe_ws_rows, mshape));
+    if (!has_dense_ffn(model)) {
+        out.router_ws = kernels::dense::router_workspace_bytes(
+            kernels::dense::k_max_batch_decode_m, std::max(1, mshape.experts));
+        const int moe_ws_rows = std::max(rows, k_max_step_rows);
+        out.moe_ws = kernels::moe::workspace_bytes(mpol, moe_ws_rows, 0, mshape);
+        out.moe_ws.scratch_bytes =
+            std::max(out.moe_ws.scratch_bytes,
+                     kernels::moe::nvfp4_bf16tc_scratch_bytes(moe_ws_rows, mshape));
+    }
 
     Bump fb = Bump::measure();
     out.off_in = model::bump_offset(fb, step_in_bytes, k_align);

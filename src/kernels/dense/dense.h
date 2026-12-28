@@ -107,6 +107,11 @@ void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* 
                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
                DenseEpilogue epi = {});
 
+// out[m][rows] = x[m][group][cols] * w, w.rows in `groups` equal groups that each read their own piece of x.
+bool supports_grouped_gemv(const weights::Dense& w, int m, int groups) noexcept;
+void grouped_gemv_bf16(const void* x_bf16, int m, int groups, const weights::Dense& w, void* out_bf16,
+                       const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
 void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
                     const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 

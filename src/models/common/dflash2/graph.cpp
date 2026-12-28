@@ -4,6 +4,7 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "kernels/dense/dense.h"
+#include "kernels/dense/q8_gemm_sm70.h"
 #include "kernels/norm/norm.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -259,6 +260,13 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
                 }
             }
             return;
+        }
+        if (nn::Linear own = lin; lin.facts != nullptr) {  // the V100's kernel for many rows
+            own.w = dispatch_weight(lin.w);
+            if (seppia::kernels::dense::q8_gemm_sm70_supported(own.w, *lin.facts)) {
+                own.forward(c, x, y);
+                return;
+            }
         }
         stripped_dequant_linear_forward(lin, c, x, y);
         return;

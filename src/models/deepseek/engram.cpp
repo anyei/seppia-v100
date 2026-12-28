@@ -16,6 +16,7 @@ namespace seppia::models::deepseek {
 
 void EngramStageBuffer::reserve(std::size_t bytes) {
     if (bytes <= cap_bytes_) return;
+    wait_uploaded();
     pinned_.reset();
     pageable_.clear();
     if (auto p = cuda::try_pin(bytes); p.has_value()) {
@@ -43,6 +44,15 @@ void EngramStageBuffer::upload_async(std::size_t bytes, Stream stream) {
     if (bytes == 0) return;
     SEPPIA_CHECK(bytes <= cap_bytes_, "deepseek::EngramStageBuffer: upload exceeds capacity");
     CUDA_CHECK(cudaMemcpyAsync(dev_.data(), host_data(), bytes, cudaMemcpyHostToDevice, stream));
+    if (uploaded_.get() == nullptr) uploaded_ = cuda::Event::create();
+    uploaded_.record(stream);
+    is_uploading_ = true;
+}
+
+void EngramStageBuffer::wait_uploaded() {
+    if (!is_uploading_) return;
+    cuda::sync_stage(uploaded_);
+    is_uploading_ = false;
 }
 
 namespace {
@@ -92,6 +102,7 @@ void execute_engram_layer(const EngramHostTable& host_table, const EngramGpuWeig
 
     const std::size_t raw_bytes = n_rows * host_table.row_bytes();
     stage.reserve(raw_bytes);
+    stage.wait_uploaded();
     host_table.gather_rows(row_ids, stage.host_data());
     stage.upload_async(raw_bytes, stream);
 
@@ -122,7 +133,8 @@ void execute_engram_layer_preuploaded_bf16(const EngramHostTable& host_table,
 
 void execute_engram_layer_bf16(const EngramHostTable& host_table, const EngramGpuWeights& weights,
                                EngramStageBuffer& stage, std::span<const int32_t> tokens,
-                               std::span<const int32_t> prev_tokens, const uint8_t* image_mask_dev,
+                               std::span<const int32_t> prev_tokens, EngramReader* reader, int layer,
+                               int prompt_offset, const uint8_t* image_mask_dev,
                                void* x_bf16, void* embed_bf16_ws, void* kv_proj_bf16_ws,
                                void* blas_ws, std::size_t blas_ws_bytes, const gpu::Facts& facts,
                                const gpu::Paths& paths, Stream stream) {
@@ -131,12 +143,14 @@ void execute_engram_layer_bf16(const EngramHostTable& host_table, const EngramGp
     const EngramParams& p = host_table.params();
     const std::size_t n_rows =
         static_cast<std::size_t>(n_tok) * static_cast<std::size_t>(p.total_heads);
-    std::vector<uint64_t> row_ids(n_rows);
-    hash_engram_tokens(p, tokens, prev_tokens, row_ids);
-
     const std::size_t raw_bytes = n_rows * host_table.row_bytes();
     stage.reserve(raw_bytes);
-    host_table.gather_rows(row_ids, stage.host_data());
+    stage.wait_uploaded();
+    if (reader == nullptr || !reader->take(layer, prompt_offset, n_tok, stage.host_data())) {
+        std::vector<uint64_t> row_ids(n_rows);
+        hash_engram_tokens(p, tokens, prev_tokens, row_ids);
+        host_table.gather_rows(row_ids, stage.host_data());
+    }
     stage.upload_async(raw_bytes, stream);
 
     execute_engram_layer_preuploaded_bf16(host_table, weights, stage.device_data(), n_tok,

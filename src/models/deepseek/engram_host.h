@@ -12,6 +12,10 @@
 #include <span>
 #include <string>
 #include <vector>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <thread>
 
 namespace seppia::models::deepseek {
 
@@ -97,6 +101,44 @@ class EngramHostTable {
     EngramParams params_{};
     weights::Storage storage_ = weights::Storage::fp8_e8m0;
     HostTable table_;
+};
+
+// Reads the table rows of a whole prompt ahead of the layers that need them, in the order in which they are needed.
+class EngramReader {
+  public:
+    struct Table {
+        int layer = -1;
+        const EngramHostTable* host = nullptr;
+    };
+    // The prompt is walked in spans; in a span each table in turn, in pieces of piece_tokens.
+    EngramReader(std::vector<Table> tables, std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens,
+                 int span_tokens, int piece_tokens, int threads = 2, int max_pieces_ahead = 64);
+    ~EngramReader();
+    EngramReader(const EngramReader&) = delete;
+    EngramReader& operator=(const EngramReader&) = delete;
+
+    // Copies the rows of the piece that starts at token `begin` to dst, waiting for them if need be. False: this piece is
+    // not among those read ahead (any more), the caller reads it.
+    bool take(int layer, int begin, int count, std::byte* dst);
+
+  private:
+    struct Piece {
+        const Table* table = nullptr;
+        int begin = 0, count = 0;
+        bool done = false;
+        std::vector<std::byte> rows;
+    };
+    void run() noexcept;
+
+    std::vector<Table> tables_;
+    std::vector<int32_t> tokens_, prev_;
+    std::vector<Piece> pieces_;
+    std::size_t next_read_ = 0, next_take_ = 0, max_ahead_ = 0;
+    bool stop_ = false;
+    std::exception_ptr err_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<std::thread> threads_;
 };
 
 }  // namespace seppia::models::deepseek

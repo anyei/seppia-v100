@@ -756,6 +756,54 @@ void test_qwen_embedded_tags_and_fallbacks_matrix() {
     }
 }
 
+// The template decides which markers count: checkpoint 1214 writes them with a space, and they are ordinary text there.
+void test_deepseek_spaced_markers() {
+    const ChatDialect& ds = models::deepseek::chat_dialect();
+    constexpr std::array<std::string_view, 7> specials = {
+        models::deepseek::k_bos_token,   models::deepseek::k_eos_token,   models::deepseek::k_user_token,
+        models::deepseek::k_assistant_token, models::deepseek::k_think_open, models::deepseek::k_think_close,
+        models::deepseek::k_image_placeholder,
+    };
+    const std::string spaced_template =
+        std::string(ds.fallback_template) + "{#- <｜DSML｜ calls> -#}";
+    const std::string code = "import os\nfor f in os.listdir('.'):\n    print(\"<b>\", f)";
+    const auto parts_for = [&](std::string_view gap, std::string_view block) {
+        const std::string g(gap), b(block);
+        const TokenPart mark{false, "｜DSML｜"};  // not a special token in the file: it is part of the text
+        return std::vector<TokenPart>{
+            {true, std::string(models::deepseek::k_think_open)}, {false, "look first"},
+            {true, std::string(models::deepseek::k_think_close)}, {false, "Listing.\n\n<"}, mark, {false, g + b + ">\n<"},
+            mark, {false, g + "invoke name=\"ipython\">\n<"}, mark,
+            {false, g + "parameter name=\"code\" string=\"true\">" + code + "</"}, mark, {false, g + "parameter>\n<"},
+            mark, {false, g + "parameter name=\"timeout\" string=\"false\">30</"}, mark, {false, g + "parameter>\n</"},
+            mark, {false, g + "invoke>\n<"}, mark, {false, g + "invoke name=\"ls\">\n</"}, mark, {false, g + "invoke>\n</"},
+            mark, {false, g + b + ">"}, {true, std::string(models::deepseek::k_eos_token)},
+        };
+    };
+    const auto check = [&](const std::string& tmpl, std::string_view gap, std::string_view block, bool is_call) {
+        for (const ChunkRegime regime : {ChunkRegime::fixed_1, ChunkRegime::fixed_2, ChunkRegime::fixed_7}) {
+            const auto enc = make_chunked_encoding(specials, tmpl, ds, split_parts(parts_for(gap, block), regime));
+            const Completion c = parse_both_modes(enc.fmt, enc.ids).accumulated;
+            SEPPIA_TEST_EQ(c.reasoning_content, "look first");
+            if (!is_call) {
+                SEPPIA_TEST_CHECK(c.tool_calls.empty());
+                continue;
+            }
+            SEPPIA_TEST_EQ(c.content, "Listing.");
+            SEPPIA_TEST_EQ(*c.finish_reason, "tool_calls");
+            SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{2});
+            SEPPIA_TEST_EQ(c.tool_calls[0].name, "ipython");
+            const OJson args = OJson::parse(c.tool_calls[0].arguments);
+            SEPPIA_TEST_EQ(args.at("code").get<std::string>(), code);
+            SEPPIA_TEST_EQ(args.at("timeout").get<int>(), 30);
+            SEPPIA_TEST_EQ(c.tool_calls[1].name, "ls");
+        }
+    };
+    check(spaced_template, " ", "calls", true);
+    check(std::string(ds.fallback_template), "", "function_calls", true);
+    check(std::string(ds.fallback_template), " ", "calls", false);
+}
+
 void test_deepseek_and_inkling2_hardening() {
     {
         const ChatDialect& ds = models::deepseek::chat_dialect();
@@ -2930,6 +2978,7 @@ int main() {
         test_nemochonk_truncated_and_invalid_fallbacks();
         test_nemochonk_mixed_parallel_and_thinking();
         test_qwen_embedded_tags_and_fallbacks_matrix();
+        test_deepseek_spaced_markers();
         test_deepseek_and_inkling2_hardening();
         test_history_roundtrip_all_dialects();
         test_prompt_untrusted_payload_special_token_isolation();

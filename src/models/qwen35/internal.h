@@ -256,6 +256,7 @@ struct FullAttnWeights {
     bool has_fused_qkv() const noexcept { return qkv.data != nullptr; }
 };
 
+// Dense models (has_dense_ffn) have their gate, up and down matrices in shared_*, and nothing else here.
 struct MoeWeights {
     const __nv_bfloat16* router_w = nullptr;
     weights::Expert experts{};
@@ -293,6 +294,7 @@ struct Weights {
     std::vector<LayerWeights> layers;
     weights::Policy resolved_policy{};
     bool has_mtp_tensors = false;
+    std::string model_id;  // dense models: from the file, they come in several sizes
     uint64_t hash = 0;
 };
 
@@ -485,7 +487,10 @@ class Qwen35Runtime final : public ModelRuntime {
     }
     uint64_t model_hash() const noexcept override { return weights_->hash; }
     std::string_view family_name() const noexcept override { return "qwen35"; }
-    std::string_view default_model_id() const noexcept override { return "qwen3.6-35b-a3b"; }
+    std::string_view default_model_id() const noexcept override {
+        if (weights_ && !weights_->model_id.empty()) return weights_->model_id;
+        return "qwen3.6-35b-a3b";
+    }
     draft::Kind default_drafter_kind() const noexcept override {
         return has_native_mtp() ? draft::Kind::hybrid : draft::Kind::none;
     }
@@ -599,8 +604,12 @@ class Qwen35Runtime final : public ModelRuntime {
     void run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> h, const float* next_norm_w,
                        nn::Tensor<__nv_bfloat16> next_norm_out, bool is_prefill,
-                       const int32_t* active_rows_dev, bool want_next_q8, bool& next_q8_ready,
-                       const float* cvec_dir = nullptr) const;
+                       const int32_t* active_rows_dev, bool x_q8_ready, bool want_next_q8,
+                       bool& next_q8_ready, const float* cvec_dir = nullptr) const;
+    void run_dense_ffn(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __nv_bfloat16> x,
+                       nn::Tensor<__nv_bfloat16> h, const float* next_norm_w,
+                       nn::Tensor<__nv_bfloat16> next_norm_out, bool x_q8_ready, bool want_next_q8,
+                       bool& next_q8_ready, const float* cvec_dir) const;
 
   private:
     std::size_t kv_page_bytes_total() const noexcept;
@@ -665,6 +674,10 @@ class Qwen35Runtime final : public ModelRuntime {
     std::vector<int> verify_widths_;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
+    // The state the MTP layer starts from. Dense models: after the final norm, as their reference code does (more drafts accepted).
+    const __nv_bfloat16* mtp_input(const nn::Tensor<__nv_bfloat16>& h, const nn::Tensor<__nv_bfloat16>& normed) const noexcept {
+        return has_dense_ffn(model_) ? normed.data : h.data;
+    }
     bool wants_final_h_ = false;
     bool graphs_enabled_ = true;
     int last_input_pos_ = 0;

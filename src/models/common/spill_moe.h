@@ -2,6 +2,7 @@
 
 #include "seppia/expert_types.h"
 #include "models/common/spill/host.h"
+#include "models/common/spill/node_rows.h"
 #include "seppia/engine.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
@@ -11,12 +12,17 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <vector>
 
 namespace seppia::cuda {
 class VmmReservoir;
+}
+
+namespace seppia::kernels::moe {
+struct LaunchPolicy;
 }
 
 namespace seppia::model {
@@ -217,10 +223,37 @@ struct SpillMoeConfig {
     bool is_wddm = false;
     bool use_l2_prefetch = true;
     bool use_vmm = true;
+    std::optional<ExpertPoolPlan> pool_plan;  // unset: plan_expert_pool decides
+    bool use_staged_prefill = true;  // false: no copy buffers on the card; prompts take the decode path
+    int prefill_banks = 2;  // waves copied ahead while reading; the memory plan must count the same number
     LruPolicyConfig policy{};
     std::vector<SpillMoeLayerDesc> layers;
     std::vector<std::shared_ptr<const void>> host_owners;
 };
+
+// The experts of many prompt tokens in one layer: ids and wts are rows * top_k.
+struct SpillSpan {
+    int layer_index = 0;
+    int rows = 0;
+    const uint16_t* x_bf16 = nullptr;
+    const int32_t* ids = nullptr;
+    const float* wts = nullptr;
+    uint16_t* out_bf16 = nullptr;
+};
+
+// What the last run_span did, for logs and tests.
+struct SpillSpanReport {
+    int hit_pairs = 0;
+    int copied_pairs = 0;
+    int cpu_pairs = 0;
+    int copied_experts = 0;
+    double card_s = 0.0;  // all copies made and all work handed to the card
+    double cpu_s = 0.0;
+    double total_s = 0.0;
+};
+
+// Threads on all nodes of the split; the thread that serves the card runs on the CPU the card is attached to. One node: unset.
+std::optional<ExpertPoolPlan> split_pool_near_card(const NodeRows& split, int device_id);
 
 class SpillMoe {
   public:
@@ -236,7 +269,8 @@ class SpillMoe {
         bool is_staged() const noexcept { return is_staged_; }
         const PrefillSpanPlan& span_plan() const noexcept { return span_plan_; }
         kernels::PrefillMissStage stage_layer(int layer_index, Stream compute_stream);
-        void prefetch_pass_start(Stream compute_stream);
+        // Before a pass over the layers in which each handles `pieces` pieces of the prompt.
+        void prefetch_pass_start(int pieces, Stream compute_stream);
         void record_pe128(int layer_index, int tokens, const int32_t* ids_dev,
                           Stream compute_stream);
 
@@ -270,8 +304,22 @@ class SpillMoe {
                             float* out_f32_dev, bool is_per_slot_output,
                             const void* next_dense_weight, std::size_t next_dense_bytes,
                             Stream moe_stream, bool enable_pdl, bool record_done_event = true);
-    void after_graph_launch(Stream compute_stream);
-    void settle_accepted(int accepted_rows);
+    // promote: also copy experts that have become popular to the card. That blocks the caller for 1 to 2 ms per expert.
+    void after_graph_launch(Stream compute_stream, bool promote = true);
+
+    // Spans: cached experts are computed on the card, the busiest others are copied to it, the CPUs do the rest. No window
+    // may be open. prepare_spans allocates for up to max_rows tokens and measures the CPUs.
+    void prepare_spans(int max_rows, Stream compute_stream);
+    int max_span_rows() const noexcept;
+    void run_span(const SpillSpan& span, const kernels::moe::LaunchPolicy& policy, Stream compute_stream);
+    const SpillSpanReport& span_report() const noexcept;
+    // The card has kernels for these experts in spans. If not, a prompt goes in waves of k_spill_max_decode_rows tokens.
+    bool supports_spans(const kernels::moe::LaunchPolicy& policy) const noexcept;
+    // For tests: the number of missing experts to copy, instead of the estimate (-1).
+    void set_span_copies(int copies) noexcept;
+    // drafter_rows: rows of the drafter's layers to count. 0 = those layers were not in this window (the same goes for
+    // accepted_rows and the model's layers); -1 = one row if any was accepted.
+    void settle_accepted(int accepted_rows, int drafter_rows = -1);
     PrefillGuard begin_prefill(int prompt_tokens, std::size_t need_scratch_bytes,
                                Stream compute_stream, int chunk_tokens = 0,
                                std::size_t per_token_state_bytes = 0);

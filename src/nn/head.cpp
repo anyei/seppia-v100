@@ -37,7 +37,7 @@ HeadPath pick_head_path(const weights::Dense& w, int rows, const gpu::Facts& fac
     }
     if (kernels::dense::supports_fp8_a16(w, rows)) return HeadPath::fp8_a16;
     if (kernels::dense::supports_gemv(w, rows)) return HeadPath::gemv;
-    if (facts.cc_major >= 8 && rows <= k_head_strip_max_rows &&
+    if (facts.cc_major >= 7 && rows <= k_head_strip_max_rows &&
         kernels::dense::supports_small_gemm_q8(
             w, std::min(rows, kernels::dense::k_small_gemm_max_m))) {
         return HeadPath::small_gemm_q8_strip;

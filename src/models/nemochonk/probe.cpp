@@ -437,7 +437,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         }
         fp.supports_mmap_experts = fp.supports_cpu_miss_compute;
         fp.measure_hybrid_stage_bytes =
-            fp.supports_cpu_miss_compute ? measure_spill_hybrid_stage_bytes : nullptr;
+            fp.supports_cpu_miss_compute ? measure_spill_hybrid_stage_bytes<k_prefill_banks> : nullptr;
 
         if (fp.moe_layers.size() == k_moe_miss_weights.size()) {
             for (std::size_t mi = 0; mi < fp.moe_layers.size(); ++mi) {

@@ -1,9 +1,11 @@
 #include "models/qwen4/probe.h"
 #include "models/common/vision/probe.h"
 
+#include "core/os.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
+#include "models/common/spill/host.h"
 #include "models/qwen4/adapters.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
@@ -11,10 +13,52 @@
 #include "seppia/vram.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace seppia::models::qwen4 {
+
+int mtp_gguf_block(const checkpoint::Bundle& bundle) {
+    if (!bundle.gguf()) return -1;
+    constexpr std::string_view k_end = ".nextn.fc_embd.weight";
+    for (const auto& tensor : bundle.tensors()) {
+        const std::string_view name = tensor.name;
+        if (!name.starts_with("blk.") || !name.ends_with(k_end)) continue;
+        const std::string number(name.substr(4, name.size() - 4 - k_end.size()));
+        const std::string prefix = "blk." + number + ".nextn.";
+        if (number.empty() || number.size() > 4 || number.find_first_not_of("0123456789") != std::string::npos) return -1;
+        for (const char* const part : {"fc_hid.weight", "enorm.weight", "hnorm.weight"}) {
+            if (!bundle.contains(prefix + part)) return -1;
+        }
+        for (const char* const part : {"output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"}) {
+            if (!bundle.contains(part)) return -1;
+        }
+        return std::stoi(number);
+    }
+    return -1;
+}
+
+draft::Kind sidecar_drafter(const checkpoint::Bundle& bundle) {
+    return mtp_gguf_block(bundle) >= 0 ? draft::Kind::mtp : draft::Kind::none;
+}
+
+void check_mtp_file(const checkpoint::Bundle& bundle, const ModelConfig& model, const std::filesystem::path& path) {
+    const auto fail = [&](const std::string& why) { throw std::invalid_argument("drafter " + os::path_utf8(path) + ": " + why); };
+    const int block = mtp_gguf_block(bundle);
+    if (block < 0) fail("neither a DFlash2 checkpoint nor a GGUF with an MTP head (blk.N.nextn.fc_embd, fc_hid, enorm, hnorm and output_hc_*)");
+    if (block != model.num_layers) {
+        fail("its MTP head follows " + std::to_string(block) + " layers, the model has " + std::to_string(model.num_layers));
+    }
+    const auto* const fc = bundle.find("blk." + std::to_string(block) + ".nextn.fc_embd.weight");
+    if (fc->shape != std::vector<int64_t>{model.hidden, model.hidden}) {
+        fail("its MTP head is not for a model of width " + std::to_string(model.hidden));
+    }
+}
 
 draft::Kind native_drafter(const checkpoint::Bundle& bundle, const ModelConfig& model) {
     if (bundle.gguf()) {
@@ -158,7 +202,11 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
     return gdn_b + ple_b + seal_b + tail_b;
 }
 
-constexpr TensorNamingSchema k_qwen4_schema = standard_tensor_schema(native_drafter);
+constexpr TensorNamingSchema k_qwen4_schema = [] {
+    TensorNamingSchema schema = standard_tensor_schema(native_drafter);
+    schema.sidecar_drafter = sidecar_drafter;
+    return schema;
+}();
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
     return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
@@ -186,10 +234,36 @@ bool is_qwen4_excluded_fp8_repack(std::string_view name) noexcept {
            name.find("hyper_connection_mixer") != std::string_view::npos;
 }
 
+// Every expert tensor of the file has a CPU loop, and gate and up of a layer have the same format.
+bool can_compute_experts_on_cpu(const checkpoint::Bundle& bundle, const gpu::ModelFootprint& fp, const ModelConfig& cfg) {
+    for (const gpu::LayerExpertFootprint& layer : fp.moe_layers) {
+        const std::string p = "blk." + std::to_string(layer.layer) + ".ffn_";
+        std::array<weights::ExpertFormat, 3> format;
+        for (std::size_t i = 0; i < 3; ++i) {
+            const checkpoint::TensorInfo* t = bundle.find(p + std::array{"gate", "up", "down"}[i] + "_exps.weight");
+            const auto known = t != nullptr ? model::storage_to_expert(t->storage) : std::nullopt;
+            if (!known) return false;
+            format[i] = *known;
+        }
+        kernels::MoeShape shape{};
+        shape.hidden = cfg.hidden;
+        shape.inter = cfg.inter_size;
+        weights::Expert ex{};
+        ex.gate_up = weights::GateUpLayout::split;
+        ex.w13_format = format[0];
+        ex.w2_format = format[2];
+        if (format[0] != format[1] || !can_compute_expert_rows(ex, shape)) return false;
+    }
+    return !fp.moe_layers.empty();
+}
+
 gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     if (eff.config.hidden == 0) eff.config = default_config();
     const ModelConfig& cfg = eff.config;
+    if (eff.has_drafter && eff.drafter_path && !eff.drafter_path->empty() && !dflash2::is_dflash2_checkpoint(*eff.drafter_path)) {
+        check_mtp_file(checkpoint::Bundle(*eff.drafter_path), cfg, *eff.drafter_path);
+    }
     auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
                      const checkpoint::Bundle& bundle) -> model::DensePlanes {
         const auto& src = tensor.src;
@@ -242,8 +316,9 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         return open_adapters(bundle, cfg, eff.loras,
                              eff.weight_policy && eff.weight_policy->is_embed_host);
     };
+    checkpoint::Bundle opened;
     gpu::ModelFootprint fp = probe_standard_footprint(
-        eff, k_qwen4_schema, nullptr, select,
+        eff, k_qwen4_schema, &opened, select,
         {.reload_tied_head = true, .native_host_only = true, .host_table = measure_ple}, adapters);
     const int eff_prefill_chunk =
         std::clamp(in.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
@@ -253,6 +328,10 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         std::min(eff_prefill_chunk, k_min_vram_clamped_chunk), cfg.hidden);
     fp.prefill = {minimum, std::max(minimum, full_prefill_bytes)};
     fp.supports_nvme_experts = false;
+    if (!fp.supports_cpu_miss_compute && can_compute_experts_on_cpu(opened, fp, cfg)) {
+        fp.supports_cpu_miss_compute = true;
+        fp.measure_hybrid_stage_bytes = measure_spill_hybrid_stage_bytes<>;
+    }
     const bool has_fp8 =
         in.facts.cc_major > 0
             ? in.facts.has_fp8

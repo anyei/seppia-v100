@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/common/arch.cuh"
+#include "kernels/common/sm70.cuh"
 
 #include <cuda_runtime.h>
 
@@ -15,10 +16,14 @@ __device__ __forceinline__ uint32_t smem_addr(const void* ptr) {
 // d[0..3] = 2x2 f32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}).
 __device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t (&a)[4],
                                                   uint32_t b0, uint32_t b1) {
+#if SEPPIA_SM70_SHIMS
+    sm70::mma_m16n8<sm70::DotBf16>(d, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t (&a)[4],
@@ -29,10 +34,14 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t 
 // d[0..3] = 2x2 f32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}).
 __device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4], const uint32_t (&a)[4],
                                                  uint32_t b0, uint32_t b1) {
+#if SEPPIA_SM70_SHIMS
+    sm70::mma_m16n8<sm70::DotF16>(d, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4], const uint32_t (&a)[4],
@@ -49,10 +58,14 @@ __device__ __forceinline__ void mma_u4_f16(float (&d)[4], const uint4& a, uint32
 // d[0..3] = 2x2 s32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}); a=4x4 s8, b=2x4 s8.
 __device__ __forceinline__ void mma_m16n8k32_s8(int32_t (&d)[4], const uint32_t (&a)[4],
                                                 uint32_t b0, uint32_t b1) {
+#if SEPPIA_SM70_SHIMS
+    sm70::mma_m16n8<sm70::DotS8>(d, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ void mma_m16n8k32_s8(int32_t (&d)[4], const uint32_t (&a)[4],
@@ -85,10 +98,14 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3(float (&d)[4], const uint32_t 
 
 // Lanes 0..15 supply row addresses for two 8x8 b16 matrices; every lane receives its MMA fragment pair.
 __device__ __forceinline__ void ldmatrix_x2(uint32_t (&r)[2], uint32_t addr) {
+#if SEPPIA_SM70_SHIMS
+    sm70::ldmatrix(r, addr);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
                  : "=r"(r[0]), "=r"(r[1])
                  : "r"(addr)
                  : "memory");
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x2(uint32_t (&r)[2], const void* smem_ptr) {
@@ -97,10 +114,14 @@ __device__ __forceinline__ void ldmatrix_x2(uint32_t (&r)[2], const void* smem_p
 
 // Lanes 0..31 supply row addresses for four 8x8 b16 matrices (matrix = lane/8, row = lane%8).
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) {
+#if SEPPIA_SM70_SHIMS
+    sm70::ldmatrix(r, addr);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(addr)
                  : "memory");
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_ptr) {
@@ -108,10 +129,14 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_p
 }
 
 __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], uint32_t addr) {
+#if SEPPIA_SM70_SHIMS
+    sm70::ldmatrix_trans(r, addr);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(addr)
                  : "memory");
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* smem_ptr) {
@@ -121,14 +146,22 @@ __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* 
 // Transposes an 8x8 b16 register tile across warp lanes (MMA accumulator layout -> B operand layout).
 __device__ __forceinline__ uint32_t movmatrix_x1(uint32_t x) {
     uint32_t y;
+#if SEPPIA_SM70_SHIMS
+    y = sm70::movmatrix_trans(x);
+#else
     asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(y) : "r"(x));
+#endif
     return y;
 }
 
 __device__ __forceinline__ void cp_async16(uint32_t smem_dst, const void* gmem_src, int src_bytes = 16) {
+#if SEPPIA_SM70_SHIMS
+    sm70::cp<16>(smem_dst, gmem_src, src_bytes);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
                  :: "r"(smem_dst), "l"(gmem_src), "r"(src_bytes)
                  : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src, int src_bytes = 16) {
@@ -136,40 +169,68 @@ __device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src,
 }
 
 __device__ __forceinline__ void cp_async_commit() {
+#if SEPPIA_SM70_SHIMS
+    // Copies are synchronous.
+#else
     asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async_ca16(void* smem_dst, const void* gmem_src) {
+#if SEPPIA_SM70_SHIMS
+    sm70::cp<16>(smem_addr(smem_dst), gmem_src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;"
                  :: "r"(smem_addr(smem_dst)), "l"(gmem_src)
                  : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async4(void* smem_dst, const void* gmem_src) {
+#if SEPPIA_SM70_SHIMS
+    sm70::cp<4>(smem_addr(smem_dst), gmem_src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;"
                  :: "r"(smem_addr(smem_dst)), "l"(gmem_src)
                  : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async4_z(void* smem_dst, const void* gmem_src, bool pred) {
+#if SEPPIA_SM70_SHIMS
+    sm70::cp<4>(smem_addr(smem_dst), gmem_src, pred ? 4 : 0);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
                  :: "r"(smem_addr(smem_dst)), "l"(gmem_src), "r"(pred ? 4 : 0)
                  : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async8(void* smem_dst, const void* gmem_src) {
+#if SEPPIA_SM70_SHIMS
+    sm70::cp<8>(smem_addr(smem_dst), gmem_src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;"
                  :: "r"(smem_addr(smem_dst)), "l"(gmem_src)
                  : "memory");
+#endif
 }
 
 template <int k_groups>
 __device__ __forceinline__ void cp_async_wait() {
+#if SEPPIA_SM70_SHIMS
+    // Copies are synchronous.
+#else
     asm volatile("cp.async.wait_group %0;" :: "n"(k_groups) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async_wait_all() {
+#if SEPPIA_SM70_SHIMS
+    // Copies are synchronous.
+#else
     asm volatile("cp.async.wait_all;" ::: "memory");
+#endif
 }
 
 // XOR with (row & 7) spreads 8 consecutive rows across distinct 16-byte SMEM banks for conflict-free ldmatrix.

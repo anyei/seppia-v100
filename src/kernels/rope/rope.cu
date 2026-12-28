@@ -74,7 +74,7 @@ neox_rope_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__
     const int pair = idx - head * half_dim;
     const std::int64_t pos =
         positions ? ((pos_stride != 0 ? positions[token] : (positions[0] + token)) + pos_offset)
-                  : (pos_offset + token);
+                  : (pos_offset + static_cast<std::int64_t>(token) * (pos_stride != 0 ? pos_stride : 1));
 
     const float inv_freq =
         pair_inv_freq(pair, neg_2_log_theta_over_d, inv_scale, yarn_low, yarn_inv_span);
@@ -114,7 +114,7 @@ interleaved_rope_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __res
     const int pair = idx - head * half_dim;
     const std::int64_t pos =
         positions ? ((pos_stride != 0 ? positions[token] : (positions[0] + token)) + pos_offset)
-                  : (pos_offset + token);
+                  : (pos_offset + static_cast<std::int64_t>(token) * (pos_stride != 0 ? pos_stride : 1));
 
     const float inv_freq =
         pair_inv_freq(pair, neg_2_log_theta_over_d, inv_scale, yarn_low, yarn_inv_span);

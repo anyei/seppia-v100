@@ -39,6 +39,7 @@ inline constexpr int k_moe_latent = 768;
 inline constexpr int k_experts = 512;
 inline constexpr int k_top_k = 10;
 inline constexpr int k_shared_experts = 1;
+inline constexpr int k_prefill_banks = 4;  // groups of missing experts copied ahead while reading: 2 are 12 % slower, 8 only 1 % faster
 inline constexpr float k_routed_scale = 3.16f;
 inline constexpr float k_act_clamp = 16.0f;
 inline constexpr float k_rms_norm_eps = 1e-5f;

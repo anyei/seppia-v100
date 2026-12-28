@@ -139,6 +139,14 @@ inline LayerExpertMeta inspect_layer_experts(const checkpoint::Bundle& b, const 
     return meta;
 }
 
+// Row-major MXFP4 with gate and up in tensors of their own, as in a GGUF file.
+inline bool can_compute_on_cpu(const LayerExpertMeta& m) noexcept {
+    using S = weights::Storage;
+    return !m.layout.resident_only && m.w1_ti != nullptr && m.w3_ti != nullptr && m.w2_ti != nullptr &&
+           m.w1_ti->storage == S::mxfp4 && m.w3_ti->storage == S::mxfp4 &&
+           m.w2_ti->storage == S::mxfp4 && m.w1_ti->mapped && m.w3_ti->mapped && m.w2_ti->mapped;
+}
+
 inline gpu::LayerExpertPlan expert_binding(const gpu::MemoryPlan& plan,
                                             const gpu::LayerExpertFootprint& layer,
                                             std::size_t layer_count) {
@@ -153,6 +161,11 @@ inline gpu::LayerExpertPlan expert_binding(const gpu::MemoryPlan& plan,
     if (lp.primary_vram_slots == layer.experts) {
         SEPPIA_CHECK(!lp.ram_slots && !lp.nvme_slots && !lp.fetch_scratch_slots,
                      "deepseek: unexpected tier for resident experts");
+    } else if (plan.resolved_spill_mode == SpillMode::hybrid) {
+        SEPPIA_CHECK(!layer.resident_only && !lp.fetch_scratch_slots && !lp.nvme_slots &&
+                         lp.ram_slots == layer.experts && lp.primary_vram_slots > 0 &&
+                         lp.primary_vram_slots < layer.experts,
+                     "deepseek: incompatible CPU expert geometry");
     } else {
         SEPPIA_CHECK(!layer.resident_only && layer.fetch_slots > 0 &&
                          lp.fetch_scratch_slots == layer.fetch_slots && lp.primary_vram_slots >= 0 &&

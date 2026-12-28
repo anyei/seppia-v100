@@ -58,6 +58,22 @@ struct SpillMergeArgs {
 };
 static_assert(std::is_trivially_copyable_v<SpillMergeArgs>);
 
+// Sums the experts of many tokens: result i of a token is row where[i] of `card`, or row ~where[i] of `host` (page-locked,
+// read over the bus), or nothing if where[i] is k_span_none. Added in top-k order.
+inline constexpr int32_t k_span_none = INT32_MIN;
+struct SpanSumArgs {
+    int rows = 0;
+    int top_k = 0;
+    int hidden = 0;
+    const int32_t* where = nullptr;
+    const float* wts = nullptr;
+    const float* card = nullptr;
+    const float* host = nullptr;
+    uint16_t* out_bf16 = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<SpanSumArgs>);
+void launch_span_sum(const SpanSumArgs& args, Stream stream);
+
 void launch_spill_ring(const SpillRingArgs& args, Stream stream, bool enable_pdl = false);
 void launch_spill_merge(const SpillMergeArgs& args, Stream stream, bool enable_pdl = false);
 

@@ -35,7 +35,8 @@ std::size_t ImageCache::KeyHash::operator()(const Key& k) const noexcept {
     h = math::splitmix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(k.grid_max_tokens)));
     h = math::splitmix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(k.grid_max_side_px)));
     h = math::splitmix64(h ^ (static_cast<uint64_t>(k.resize_policy) |
-                              (static_cast<uint64_t>(k.alpha_bg) << 8)));
+                              (static_cast<uint64_t>(k.alpha_bg) << 8) |
+                              (static_cast<uint64_t>(static_cast<uint32_t>(k.grid_patch_px)) << 16)));
     return static_cast<std::size_t>(h);
 }
 
@@ -56,6 +57,7 @@ ImageCache::Key ImageCache::make_key(ImageSourceKind kind, std::span<const uint8
         .grid_min_pixels = limits.grid.min_pixels,
         .grid_max_tokens = limits.grid.max_tokens,
         .grid_max_side_px = limits.grid.max_side_px,
+        .grid_patch_px = limits.grid.patch_px,
         .resize_policy = limits.grid.resize_policy,
         .alpha_bg = limits.grid.alpha_bg,
     };

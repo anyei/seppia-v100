@@ -304,6 +304,7 @@ constexpr int moe_tier_rank(nn::PrefillGemmKind k) noexcept {
         case nn::PrefillGemmKind::bf16:       return 0;
         case nn::PrefillGemmKind::int8:       return 1;
         case nn::PrefillGemmKind::q8:         return 2;
+        case nn::PrefillGemmKind::kq_sm70:    return 2;
         case nn::PrefillGemmKind::fp8:        return 3;
         case nn::PrefillGemmKind::mxfp8_120a: return 4;
         case nn::PrefillGemmKind::mxfp4_120a: return 4;
@@ -1564,6 +1565,18 @@ void test_v26_all7_sms_all30_dense_all29_expert() {
     shape.act = kernels::moe::MoeAct::swiglu;
     for (const auto& [name, fmt] : weights::k_expert_names) {
         (void)name;
+        for (const bool is_up : {true, false}) {  // the V100 has its own kernel for these three formats
+            gpu::Facts v100 = all7[0].facts;
+            v100.cc_major = 7;
+            v100.cc_minor = 0;
+            v100.sms = 72;
+            v100.smem_block_optin_bytes = 98304;
+            const bool kq = fmt == weights::ExpertFormat::q4_k || fmt == weights::ExpertFormat::q5_k ||
+                            fmt == weights::ExpertFormat::q6_k;
+            const nn::PrefillGemmKind pk = nn::pick_moe_prefill_gemm(
+                fmt, weights::GateUpLayout::split, is_up, 64, nn::moe_policy(v100, gpu::Paths{}), shape, false);
+            SEPPIA_TEST_EQ(pk == nn::PrefillGemmKind::kq_sm70, kq);
+        }
         for (int m : {1, 8, 64}) {
             for (const GpuProfile& gp : all7) {
                 const auto pol = nn::moe_policy(gp.facts, gp.paths);

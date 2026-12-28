@@ -763,6 +763,11 @@ model::ElasticVmmResult run_qwen35_elastic_kv(State& state, Weights& weights,
             planes.push_back({&state.aux_heaps[f], state.aux_cache[f], page_b.aux, a_chunk});
         }
     }
+    // The last step may have left its window for the CPU experts open: no resize while it is.
+    if (weights.spill_moe != nullptr && state.pending_spill_settle_rows > 0) {
+        weights.spill_moe->settle_accepted(state.pending_spill_settle_rows);
+        state.pending_spill_settle_rows = 0;
+    }
     const model::ElasticVmmContext ctx{
         .kv_planes = planes,
         .reservoir = &state.vmm_reservoir,

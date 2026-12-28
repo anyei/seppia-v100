@@ -834,7 +834,8 @@ bool can_gemv_gated_mix(const weights::Dense& w, int m, int groups, int group_di
         return m >= 1 && m <= k_max_batch_decode_m && native_fused_weight_ok(w, false) &&
                w.cols == 256 && groups == 4 && group_dim > 0 && groups * group_dim == w.rows;
     }
-    if (!can_prepare_q8_1(w, m) || w.row_map != nullptr) return false;
+    // The row kernels read whole chunks of 256 columns; can_prepare_q8_1 also takes narrow weights of any 32 columns.
+    if (!can_prepare_q8_1(w, m) || w.row_map != nullptr || (w.cols & 255) != 0) return false;
     const bool s8tc_ok = w.layout == weights::DenseLayout::s8tc_16x32 && groups == 4 &&
                          s8tc_supports_format(w.format);
     if (!s8tc_ok && w.format != weights::DenseFormat::q6_k &&

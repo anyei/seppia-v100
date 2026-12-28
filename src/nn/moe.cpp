@@ -122,18 +122,37 @@ void dispatch_stage_with_misses(Ctx& c, const weights::Expert& experts, bool is_
     }
 }
 
+// Rows in f16 with a power-of-two scale each, as the V100's expert kernels read them.
+struct F16Rows {
+    const std::uint16_t* x = nullptr;
+    const float* scale = nullptr;
+};
+
+F16Rows to_f16_rows(Ctx& c, const std::uint16_t* in_bf16, int rows, int cols, int tokens = 0,
+                    const kernels::moe::RouteWork* only = nullptr) {
+    auto x = c.alloc<std::uint16_t>(rows, cols);
+    auto scale = c.alloc<float>(rows, 1);
+    if (c.is_measuring()) return {};
+    if (only != nullptr) kernels::moe::quantize_f16_tiles(in_bf16, tokens, *only, x.data, scale.data, c.stream);
+    else kernels::moe::quantize_f16(in_bf16, rows, cols, x.data, scale.data, c.stream);
+    return {x.data, scale.data};
+}
+
 void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFormat fmt,
                        weights::GateUpLayout layout, bool is_gate_up, const std::uint16_t* in_bf16,
                        int q_rows, int q_cols, int tokens, const kernels::moe::RouteWork& work,
                        const MissContext* miss, std::uint16_t* out_bf16,
                        const kernels::moe::LaunchPolicy& policy, const kernels::moe::Shape& shape,
-                       bool force_bf16 = false, const float2* delta_gu = nullptr) {
+                       bool force_bf16 = false, const float2* delta_gu = nullptr, const F16Rows* ready = nullptr) {
     force_bf16 = force_bf16 || (delta_gu != nullptr);
     const bool has_non_nvfp4_factor =
         (fmt != weights::ExpertFormat::nvfp4) &&
         ((is_gate_up ? experts.w13_factor : experts.w2_factor) != nullptr);
     PrefillGemmKind kind =
         pick_moe_prefill_gemm(fmt, layout, is_gate_up, tokens, policy, shape, force_bf16);
+    if (has_non_nvfp4_factor && kind == PrefillGemmKind::kq_sm70) {
+        kind = kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, policy, shape) ? PrefillGemmKind::q8 : PrefillGemmKind::bf16;
+    }
     if (has_non_nvfp4_factor &&
         (kind == PrefillGemmKind::mxfp4_120a || kind == PrefillGemmKind::mxfp8_120a)) {
         if (kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, policy, shape)) {
@@ -246,6 +265,17 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                 is_gate_up ? kernels::moe::wgemm_gate_up_q8 : kernels::moe::wgemm_down_q8;
             dispatch([&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
                 fn(ex, q_codes.data, q_ds.data, tokens, rw, out_bf16, policy, c.stream);
+            });
+            return;
+        }
+        case PrefillGemmKind::kq_sm70: {
+            // Without misses to come, "down" reads the rows of these tiles and no others.
+            const bool tiles_only = !is_gate_up && miss == nullptr;
+            const F16Rows in = ready != nullptr ? *ready : to_f16_rows(c, in_bf16, q_rows, q_cols, tokens, tiles_only ? &work : nullptr);
+            const auto fn =
+                is_gate_up ? kernels::moe::wgemm_gate_up_kq_sm70 : kernels::moe::wgemm_down_kq_sm70;
+            dispatch([&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
+                fn(ex, in.x, in.scale, tokens, rw, out_bf16, policy, c.stream);
             });
             return;
         }
@@ -441,6 +471,12 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
             use_stage && miss_ctx.active && prefill_miss_stage->wave_count > 1 &&
             prefill_miss_stage->wave_slots > 0;
         const MissContext* miss_ptr = reserve_split ? &miss_ctx : nullptr;
+        // Every wave reads the same tokens: convert them once. Reserved for one wave too, which is what a measuring run sees.
+        const bool once = use_stage && !has_lora_up && self.experts.w13_factor == nullptr &&
+                          pick_moe_prefill_gemm(self.experts.w13_format, self.experts.gate_up, true, tokens, pol,
+                                                self.shape, false) == PrefillGemmKind::kq_sm70;
+        F16Rows x_f16{};
+        if (once) x_f16 = to_f16_rows(c, x_u16, tokens, self.shape.hidden);
         if (use_mxfp4_w4a8) {
             auto w4a8_sc = c.scope();
             auto x_codes = c.alloc<std::uint8_t>(tokens, self.shape.hidden);
@@ -463,7 +499,8 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
             if (multi_wave_stage) {
                 if (!c.is_measuring()) {
                     run_w4a8_pair(self.experts, hit_work);
-                    for (int w = 0; w < prefill_miss_stage->wave_count; ++w) {
+                    for (int i = 0; i < prefill_miss_stage->wave_count; ++i) {
+                        const int w = prefill_miss_stage->is_reversed ? prefill_miss_stage->wave_count - 1 - i : i;
                         const weights::Expert wave_ex =
                             (prefill_miss_stage->prepare_wave != nullptr)
                                 ? prefill_miss_stage->prepare_wave(prefill_miss_stage->wave_ctx, w,
@@ -515,14 +552,15 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
             auto run_pair = [&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
                 run_prefill_stage(c, ex, ex.w13_format, ex.gate_up, true, x_u16, tokens,
                                   self.shape.hidden, tokens, rw, nullptr, act_u16, pol, self.shape,
-                                  has_lora_up, dgu);
+                                  has_lora_up, dgu, once ? &x_f16 : nullptr);
                 run_prefill_stage(c, ex, ex.w2_format, weights::GateUpLayout::interleaved, false,
                                   act_u16, tokens * self.shape.top_k, self.shape.inter, tokens, rw,
                                   nullptr, down_u16, pol, self.shape);
             };
             run_pair(self.experts, hit_work);
             if (!c.is_measuring()) {
-                for (int w = 0; w < prefill_miss_stage->wave_count; ++w) {
+                for (int i = 0; i < prefill_miss_stage->wave_count; ++i) {
+                    const int w = prefill_miss_stage->is_reversed ? prefill_miss_stage->wave_count - 1 - i : i;
                     const weights::Expert wave_ex =
                         (prefill_miss_stage->prepare_wave != nullptr)
                             ? prefill_miss_stage->prepare_wave(prefill_miss_stage->wave_ctx, w,
@@ -554,7 +592,8 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
                 const float2* dgu = has_lora_up ? delta_gu.data : nullptr;
                 run_prefill_stage(c, self.experts, self.experts.w13_format, self.experts.gate_up,
                                   true, x_u16, tokens, self.shape.hidden, tokens, hit_work,
-                                  miss_ptr, act_u16, pol, self.shape, has_lora_up, dgu);
+                                  miss_ptr, act_u16, pol, self.shape, has_lora_up, dgu,
+                                  once ? &x_f16 : nullptr);
             }
             run_prefill_stage(c, self.experts, self.experts.w2_format,
                               weights::GateUpLayout::interleaved, false, act_u16,
@@ -607,6 +646,9 @@ PrefillGemmKind pick_moe_prefill_gemm(weights::ExpertFormat fmt, weights::GateUp
     }
     if (kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, policy, shape)) {
         return PrefillGemmKind::fp8;
+    }
+    if (kernels::moe::wgemm_kq_sm70_supported(fmt, layout, is_gate_up, policy, shape)) {
+        return PrefillGemmKind::kq_sm70;
     }
     if (kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, policy, shape)) {
         return PrefillGemmKind::q8;

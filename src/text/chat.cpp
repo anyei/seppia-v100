@@ -891,6 +891,10 @@ const ChatDialect* ChatFormat::match_dialect(const Tokenizer& tokenizer,
 
 ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_template,
                                   const ChatDialect& dialect) {
+    if (dialect.variant != nullptr && !dialect.variant_marker.empty() &&
+        chat_template.find(dialect.variant_marker) != std::string::npos) {
+        return from_parts(std::move(tokenizer), chat_template, *dialect.variant);
+    }
     bool template_missing_required = false;
     if (!dialect.fallback_template.empty() && !chat_template.empty()) {
         for (const std::string_view req_tok : dialect.required_template_tokens) {
@@ -1268,8 +1272,9 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     std::string_view tier_level;
     switch (d.effort_policy) {
         case EffortPolicy::passthrough:
-            context["reasoning_effort"] =
-                (!py::truthy(options.enable_thinking) && effort.is_null()) ? Json("none") : effort;
+            // Not asked for: left undefined, as Transformers does. Templates write reasoning_effort|default('xhigh'), which keeps a null.
+            if (!effort.is_null()) context["reasoning_effort"] = effort;
+            else if (!py::truthy(options.enable_thinking)) context["reasoning_effort"] = "none";
             context["enable_thinking"] = passthrough_thinking_on;
             break;
         case EffortPolicy::quantized_four_tier:

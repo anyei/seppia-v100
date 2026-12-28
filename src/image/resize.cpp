@@ -103,6 +103,126 @@ std::vector<std::uint8_t> reduce(std::span<const std::uint8_t> rgb, int height_p
     return out;
 }
 
+namespace {
+
+// Pillow's Resample.c, 8 bits per channel: a filter as wide as the step when it makes a picture smaller, 22-bit fixed point,
+// first along the rows, then along the columns.
+struct PillowTaps {
+    std::vector<TapSpan> spans;
+    std::vector<std::int32_t> weights;
+};
+
+constexpr int k_pillow_bits = 32 - 8 - 2;
+
+PillowTaps build_pillow_bicubic(int in_px, int out_px) {
+    const auto cubic = [](double x) {
+        constexpr double a = -0.5;
+        x = std::fabs(x);
+        if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1;
+        if (x < 2.0) return (((x - 5) * x + 8) * x - 4) * a;
+        return 0.0;
+    };
+    const double scale = double(in_px) / out_px;
+    const double filter_scale = std::max(scale, 1.0);
+    const double support = 2.0 * filter_scale;
+    const double inv = 1.0 / filter_scale;
+    PillowTaps table;
+    table.spans.resize(std::size_t(out_px));
+    std::vector<double> w;
+    for (int o = 0; o < out_px; ++o) {
+        const double center = (o + 0.5) * scale;
+        const int first = std::max(0, int(center - support + 0.5));
+        const int last = std::min(in_px, int(center + support + 0.5));
+        w.clear();
+        double sum = 0.0;
+        for (int i = first; i < last; ++i) {
+            w.push_back(cubic((i - center + 0.5) * inv));
+            sum += w.back();
+        }
+        table.spans[std::size_t(o)] = TapSpan{first, int(table.weights.size()), last - first};
+        for (double v : w) {
+            if (sum != 0.0) v /= sum;
+            table.weights.push_back(std::int32_t((v < 0 ? -0.5 : 0.5) + v * (1 << k_pillow_bits)));
+        }
+    }
+    return table;
+}
+
+std::uint8_t pillow_clip8(std::int32_t v) { return std::uint8_t(std::clamp(v >> k_pillow_bits, 0, 255)); }
+
+}  // namespace
+
+std::vector<std::uint8_t> resize_bicubic_pillow(std::span<const std::uint8_t> rgb, int height_px, int width_px, int out_height_px,
+                                                int out_width_px) {
+    if (height_px < 1 || width_px < 1 || out_height_px < 1 || out_width_px < 1 ||
+        rgb.size() != std::size_t(height_px) * width_px * 3) {
+        throw std::invalid_argument("image::resize_bicubic_pillow: bad sizes");
+    }
+    constexpr std::int32_t k_half = 1 << (k_pillow_bits - 1);
+    std::vector<std::uint8_t> rows(rgb.begin(), rgb.end());
+    if (out_width_px != width_px) {
+        const PillowTaps t = build_pillow_bicubic(width_px, out_width_px);
+        rows.resize(std::size_t(height_px) * out_width_px * 3);
+        for (int y = 0; y < height_px; ++y) {
+            const std::uint8_t* src = rgb.data() + std::size_t(y) * width_px * 3;
+            std::uint8_t* dst = rows.data() + std::size_t(y) * out_width_px * 3;
+            for (int x = 0; x < out_width_px; ++x, dst += 3) {
+                const TapSpan span = t.spans[std::size_t(x)];
+                const std::int32_t* w = t.weights.data() + span.offset;
+                const std::uint8_t* p = src + std::size_t(span.first) * 3;
+                std::int32_t acc[3] = {k_half, k_half, k_half};
+                for (int i = 0; i < span.count; ++i, p += 3) {
+                    acc[0] += p[0] * w[i];
+                    acc[1] += p[1] * w[i];
+                    acc[2] += p[2] * w[i];
+                }
+                for (int c = 0; c < 3; ++c) dst[c] = pillow_clip8(acc[c]);
+            }
+        }
+    }
+    if (out_height_px == height_px) return rows;
+    const PillowTaps t = build_pillow_bicubic(height_px, out_height_px);
+    const std::size_t row_elems = std::size_t(out_width_px) * 3;
+    std::vector<std::uint8_t> out(std::size_t(out_height_px) * row_elems);
+    std::vector<std::int32_t> acc(row_elems);
+    for (int y = 0; y < out_height_px; ++y) {
+        const TapSpan span = t.spans[std::size_t(y)];
+        std::fill(acc.begin(), acc.end(), k_half);
+        for (int i = 0; i < span.count; ++i) {
+            const std::int32_t w = t.weights[std::size_t(span.offset + i)];
+            const std::uint8_t* src = rows.data() + std::size_t(span.first + i) * row_elems;
+            for (std::size_t j = 0; j < row_elems; ++j) acc[j] += src[j] * w;
+        }
+        std::uint8_t* dst = out.data() + std::size_t(y) * row_elems;
+        for (std::size_t j = 0; j < row_elems; ++j) dst[j] = pillow_clip8(acc[j]);
+    }
+    return out;
+}
+
+std::vector<std::uint8_t> pad_bicubic_pillow(std::span<const std::uint8_t> rgb, int height_px, int width_px, int out_height_px,
+                                             int out_width_px) {
+    if (height_px < 1 || width_px < 1 || out_height_px < 1 || out_width_px < 1) {
+        throw std::invalid_argument("image::pad_bicubic_pillow: bad sizes");
+    }
+    int h = out_height_px;
+    int w = out_width_px;
+    const double have = double(width_px) / height_px;
+    const double want = double(out_width_px) / out_height_px;
+    // Python rounds halves to even; Pillow refuses a side of 0, one pixel is kept here.
+    if (have > want) h = std::clamp(round_half_even_pos(double(height_px) / width_px * out_width_px), 1, out_height_px);
+    if (have < want) w = std::clamp(round_half_even_pos(double(width_px) / height_px * out_height_px), 1, out_width_px);
+    std::vector<std::uint8_t> small = resize_bicubic_pillow(rgb, height_px, width_px, h, w);
+    if (h == out_height_px && w == out_width_px) return small;
+    std::vector<std::uint8_t> out(std::size_t(out_height_px) * out_width_px * 3, std::uint8_t{127});
+    const int y0 = round_half_even_pos((out_height_px - h) * 0.5);
+    const int x0 = round_half_even_pos((out_width_px - w) * 0.5);
+    for (int y = 0; y < h; ++y) {
+        std::copy_n(small.data() + std::size_t(y) * w * 3, std::size_t(w) * 3,
+                    out.data() + (std::size_t(y0 + y) * out_width_px + x0) * 3);
+    }
+    return out;
+}
+
 std::vector<float> resize_bicubic_opencv(std::span<const std::uint8_t> rgb, int height_px, int width_px,
                                          int out_height_px, int out_width_px) {
     if (height_px < 1 || width_px < 1 || out_height_px < 1 || out_width_px < 1 ||

@@ -46,6 +46,12 @@ struct GraphKey {
 
 inline constexpr int k_step_batch_tokens = 8;
 
+// Steps of 1 to 5 tokens (a draft has up to 4), from an even or odd place, each in pieces between the Engram layers. One such
+// set is made at the start and kept for good, for short texts; a longer text needs a whole set of its own, and one-token steps
+// exist with and without taps. With less room the graphs in use push each other out.
+inline constexpr std::size_t k_step_graph_set = 5u * 2u * (1u + k_default_engram_layers.size());
+inline constexpr std::size_t k_step_graph_entries = 2u * k_step_graph_set + 2u * (1u + k_default_engram_layers.size());
+
 struct KvSourceCache {
     int layer_id = -1;
     int ratio = 2;
@@ -148,8 +154,7 @@ struct RuntimeState {
     bool nvme_wave_stage_busy = false;
     bool nvme_wave_stage_tried = false;
     cuda::DeviceBuffer nvme_slot_idx_dev;
-    model::GraphCache<GraphKey, std::monostate,
-                      k_step_batch_tokens * 2 * (1 + k_default_engram_layers.size())> graphs;
+    model::GraphCache<GraphKey, std::monostate, k_step_graph_entries> graphs;
     model::PrunedHead pruned_head;
 
     std::vector<int32_t> recent_tokens;

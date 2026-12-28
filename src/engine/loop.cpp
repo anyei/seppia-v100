@@ -1571,7 +1571,7 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
             std::lock_guard lock(mu_);
             has_waiting = !waiting_.empty();
         }
-        if (!has_waiting && remaining_gen > 1 && active_req.first_logits_dev != nullptr &&
+        if ((!has_waiting || batch_spec_.max_slots == 1) && remaining_gen > 1 && active_req.first_logits_dev != nullptr &&
             step_solo_spec(active_req)) {
             return;
         }

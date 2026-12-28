@@ -1863,7 +1863,7 @@ bool supports_hc_up_pre_mix_prefill(const weights::Dense& w_up, int hidden, int 
     if (hidden != k_fuse_hidden || hc_count != k_fuse_streams || hc_lowrank != k_fuse_down_rows) {
         return false;
     }
-    if (facts.cc_major < 8 || w_up.data == nullptr || w_up.rows != k_fuse_width ||
+    if (facts.cc_major < 7 || w_up.data == nullptr || w_up.rows != k_fuse_width ||
         w_up.cols != k_fuse_down_rows || w_up.layout != weights::DenseLayout::row_major ||
         w_up.row_map != nullptr || w_up.zeros != nullptr || w_up.group_elems != 0 ||
         !fp8::is_aligned_16(w_up.data)) {

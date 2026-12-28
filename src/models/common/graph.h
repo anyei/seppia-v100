@@ -199,8 +199,12 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries>& cache, co
             throw;
         } else {
             if (cache.preparing) throw;
+            // The budget is also checked after the launch. The step has then run and must not run a second time.
+            const bool has_run = next.graph.has_replayed();
+            if (has_run && out_entry) throw;
             next.graph.reset();
             cuda::trim_graph_mem_pool(stream);
+            if (has_run) return {GraphReplay::captured, nullptr};
             return {GraphReplay::fallback, "vram_pressure"};
         }
     }

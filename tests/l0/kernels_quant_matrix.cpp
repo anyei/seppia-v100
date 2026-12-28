@@ -380,7 +380,7 @@ void test_mx_decode_and_paired_gate_up(Rng& rng, const gpu::Facts& facts, const 
         DeviceArray<uint16_t> y_dev(sz(2, rows));
 
         const bool expect_supported =
-            facts.cc() >= 80 && paths.dense_m1 != gpu::DenseM1Path::cuda_core;
+            facts.cc() >= 70 && paths.dense_m1 != gpu::DenseM1Path::cuda_core;
         SEPPIA_TEST_EQ(kernels::dense::supports_mx_mma(wg.desc(), 2, facts, paths),
                        expect_supported);
         SEPPIA_TEST_EQ(kernels::dense::supports_mx_mma_pair(wg.desc(), wu.desc(), 2, facts, paths),

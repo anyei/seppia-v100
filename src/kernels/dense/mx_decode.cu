@@ -1493,7 +1493,7 @@ MxMmaPlan plan_mx_mma(const weights::Dense& w, int m, const gpu::Facts& facts,
                       const weights::Dense* w_up = nullptr,
                       bool x_aligned16 = true) noexcept {
     MxMmaPlan plan{};
-    if (facts.cc() < 80 || m <= 0 || m > k_mx_mma_max_m) return plan;
+    if (facts.cc() < 70 || m <= 0 || m > k_mx_mma_max_m) return plan;
     if (!is_mx_decode_format(w.format)) return plan;
     if (w.layout != DenseLayout::row_major || w.data == nullptr) {
         return plan;

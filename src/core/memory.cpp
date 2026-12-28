@@ -202,14 +202,15 @@ void DeviceBuffer::reset() noexcept {
     bytes_ = 0;
 }
 
-PinnedHost::PinnedHost(std::size_t bytes, std::size_t mapped_bytes, Ledger::Grant backing)
+PinnedHost::PinnedHost(std::size_t bytes, std::size_t mapped_bytes, Ledger::Grant backing, const FirstTouch& touch)
     : bytes_(bytes), mapped_bytes_(mapped_bytes), backing_(std::move(backing)) {
-    backing_.back([this] {
+    backing_.back([this, &touch] {
         try {
             data_ = static_cast<std::byte*>(os::alloc_host_huge(mapped_bytes_));
         } catch (const std::bad_alloc&) {
             throw Exhausted(k_ram, "host allocation");
         }
+        if (touch) return touch(data_, mapped_bytes_);
         const auto page = os::page_size_bytes();
         for (std::size_t offset = 0; offset < mapped_bytes_; offset += page) {
             data_[offset] = std::byte{};
@@ -408,7 +409,8 @@ void MappedHost::reset() noexcept {
 }
 
 std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes,
-                                  std::string* error_out, const char* perf_key) {
+                                  std::string* error_out, const char* perf_key,
+                                  const PinnedHost::FirstTouch& touch) {
     if (error_out) error_out->clear();
     const auto span = vram::align_pin_bytes(bytes, os::page_size_bytes());
     if (!span) {
@@ -419,7 +421,7 @@ std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes,
         const auto budget = pin_budget(headroom_bytes);
         auto backing = reserve_host(*span);
         auto pin = reserve_host(0, *span);
-        PinnedHost buffer(bytes, *span, std::move(backing));
+        PinnedHost buffer(bytes, *span, std::move(backing), touch);
         buffer.register_pages(buffer.data_, *span, std::move(pin));
         return buffer;
     } catch (const Exhausted& error) {

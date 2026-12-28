@@ -6,6 +6,7 @@
 #include "seppia/vram.h"
 
 #include <cstddef>
+#include <functional>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -54,6 +55,9 @@ class PinnedHost {
     PinnedHost(PinnedHost&& other) noexcept;
     PinnedHost& operator=(PinnedHost&& other) noexcept;
 
+    // Writes every page of a new buffer once, which decides where it is in RAM. Without one: huge pages, all from this thread.
+    using FirstTouch = std::function<void(std::byte* data, std::size_t bytes)>;
+
     static PinnedHost unpinned(std::size_t bytes);
     static std::size_t total_pinned_bytes() noexcept;
 
@@ -70,8 +74,8 @@ class PinnedHost {
     void reset() noexcept;
 
   private:
-    friend std::optional<PinnedHost> try_pin(std::size_t, std::size_t, std::string*, const char*);
-    PinnedHost(std::size_t bytes, std::size_t mapped_bytes, admission::Ledger::Grant backing);
+    friend std::optional<PinnedHost> try_pin(std::size_t, std::size_t, std::string*, const char*, const FirstTouch&);
+    PinnedHost(std::size_t bytes, std::size_t mapped_bytes, admission::Ledger::Grant backing, const FirstTouch& touch = {});
     void register_pages(std::byte* base, std::size_t span_bytes, admission::Ledger::Grant pin);
     void unregister_pages();
     void clear_views() noexcept;
@@ -126,7 +130,8 @@ constexpr bool fits_pin_quota(std::size_t bytes, std::size_t pinned_bytes, std::
 
 std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes = 0,
                                   std::string* error_out = nullptr,
-                                  const char* perf_key = "host_pin_pageable");
+                                  const char* perf_key = "host_pin_pageable",
+                                  const PinnedHost::FirstTouch& touch = {});
 std::optional<MappedHost> try_map(std::size_t bytes, std::size_t headroom_bytes = 0);
 
 }  // namespace seppia::cuda

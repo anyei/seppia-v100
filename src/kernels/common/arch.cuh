@@ -28,3 +28,10 @@
 #else
 #define SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT 0
 #endif
+
+// Volta/Turing: no m16n8k16 TC ops, cp.async, mbarrier, or bf16 SIMD FMA; kernels/common/sm70.cuh supplies replacements.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define SEPPIA_SM70_SHIMS 1
+#else
+#define SEPPIA_SM70_SHIMS 0
+#endif

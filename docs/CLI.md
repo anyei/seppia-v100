@@ -102,7 +102,7 @@ Pass one or more comma-separated `COMP=FMT` pairs (flag is repeatable; `_` in co
 
 Keep up to four recurrent states while serving one request at a time. The default `auto` aims for two states on checkpointed models and can add more for multiple batch slots. With two or more fitted states, the existing prefill policy can save intermediate prefixes on long prompts. Checkpoints share prefix KV pages. SealKV also copies each unsealed tail.
 
-The startup log reports the fitted count as `ckpt`. Model capacity, KV growth, active slots and speculative verification can leave less space than requested. Additional states beyond the first two use only free space that does not require shrinking the expert cache. With `--cache-isolation off`, prefix reuse is disabled. Setting the count to zero leaves idle-slot reuse and host or disk parking under their own policies.
+The startup log reports the fitted count as `ckpt`. Model capacity, KV growth, active slots and speculative verification can leave less space than requested. When some experts stay in host RAM, a count given explicitly comes before the expert cache, which then gets fewer places. When all experts are on the card, active slots and drafts come first; with `auto`, states beyond the first use only space that is left over. With `--cache-isolation off`, prefix reuse is disabled. Setting the count to zero leaves idle-slot reuse and host or disk parking under their own policies.
 
 ```bash
 seppia serve "$MODEL" --max-batch 1 --checkpoint-slots 4 --cache-isolation tenant
@@ -280,6 +280,10 @@ In addition to all [Engine](#2-engine--model-loading-flags), [Drafter](#3-specul
 | `--log-level LEVEL` | — | `INFO` | Server log verbosity: `TRACE`, `DEBUG`, `INFO`, `WARN` (`WARNING`), `ERROR`, `OFF` (case-insensitive) |
 | `--hud` | — | `false` | Live terminal telemetry panel instead of per-request log lines (requires a TTY) |
 | `--banner [on\|off]`, `--no-banner` *(advanced)* | `SEPPIA_BANNER` | `on` | Startup banner and load progress HUD (`--no-banner` aliases `--banner off`) |
+
+### While the model loads
+
+The port opens before the model loads. Until the model is ready, `/livez` answers 200 and everything else 503 with `Retry-After` and how far the load is; `/` shows it as a page. With `--api-key` the answers say only that the model is loading. Without the progress display of a terminal, the log gets the same line every 30 seconds. Not with `--port 0`, and not for models that load on their first request.
 
 ### Model presets
 
@@ -516,7 +520,7 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_CHECKPOINT_SLOTS` | `--checkpoint-slots` | `auto` | Recurrent checkpoint limit (`auto` or `0..32`) |
 | `SEPPIA_CACHE_ISOLATION` | `--cache-isolation` | `global` | KV prefix cache isolation mode: `global`, `tenant`, or `off` |
 | `SEPPIA_ITL_TARGET_MS` | `--itl-target-ms` | `0` (auto 100ms) | Target inter-token latency in ms for chunked prefill (`>= 0`; `0` = auto 100ms) |
-| `SEPPIA_PRUNED_UNEMBED` | — | `1` (on) | Boolean; enable (`1`) or disable (`0`) exact Tensor Core pruned unembedding |
+| `SEPPIA_PRUNED_UNEMBED` | — | on for `sm_80+`, else off | Boolean; enable (`1`) or disable (`0`) exact Tensor Core pruned unembedding (emulated and slow below `sm_80`) |
 | `SEPPIA_L2_HINTS` | — | GPU default | Override L2 cache hint policy: `off` or `evict_first` (requires CUDA 13.4+ build/runtime, driver 12.4+, `sm_80+`) |
 | `SEPPIA_PDL` | — | GPU default | Override Programmatic Dependent Launch: `off` or `on` (requires `sm_90+`) |
 | `SEPPIA_MOE_MMA` | — | GPU default | Override MoE MMA kernel path: `bf16_dequant` or `block_scaled_120a` (requires `sm_120a`) |

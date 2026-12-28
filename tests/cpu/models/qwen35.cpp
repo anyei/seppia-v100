@@ -19,29 +19,34 @@ using namespace seppia;
 namespace q35 = seppia::models::qwen35;
 
 void write_synthetic_qwen35_gguf(const std::filesystem::path& path, uint32_t block_count,
-                                 uint32_t nextn_layers) {
+                                 uint32_t nextn_layers, bool is_dense = false) {
     test::GgufWriter w;
-    w.header(0, 21);
-    w.kv_str("general.architecture", "qwen35moe");
-    w.kv_u32("qwen35moe.embedding_length", 2048);
-    w.kv_u32("qwen35moe.block_count", block_count);
-    w.kv_u32("qwen35moe.attention.head_count", 16);
-    w.kv_u32("qwen35moe.attention.head_count_kv", 2);
-    w.kv_u32("qwen35moe.attention.key_length", 256);
-    w.kv_u32("qwen35moe.expert_feed_forward_length", 512);
-    w.kv_u32("qwen35moe.expert_shared_feed_forward_length", 512);
-    w.kv_u32("qwen35moe.expert_count", 256);
-    w.kv_u32("qwen35moe.expert_used_count", 8);
-    w.kv_u32("qwen35moe.vocab_size", 248320);
-    w.kv_u32("qwen35moe.rope.dimension_count", 64);
-    w.kv_f32("qwen35moe.rope.freq_base", 10000000.0f);
-    w.kv_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
-    w.kv_u32("qwen35moe.full_attention_interval", 4);
-    w.kv_u32("qwen35moe.ssm.group_count", 16);
-    w.kv_u32("qwen35moe.ssm.time_step_rank", 32);
-    w.kv_u32("qwen35moe.ssm.state_size", 128);
-    w.kv_u32("qwen35moe.ssm.conv_kernel", 4);
-    w.kv_u32("qwen35moe.nextn_predict_layers", nextn_layers);
+    w.header(0, is_dense ? 18 : 21);
+    const std::string arch = is_dense ? "qwen35" : "qwen35moe";
+    w.kv_str("general.architecture", arch);
+    w.kv_u32(arch + ".embedding_length", 2048);
+    w.kv_u32(arch + ".block_count", block_count);
+    w.kv_u32(arch + ".attention.head_count", 16);
+    w.kv_u32(arch + ".attention.head_count_kv", 2);
+    w.kv_u32(arch + ".attention.key_length", 256);
+    if (is_dense) {
+        w.kv_u32(arch + ".feed_forward_length", 17408);
+    } else {
+        w.kv_u32(arch + ".expert_feed_forward_length", 512);
+        w.kv_u32(arch + ".expert_shared_feed_forward_length", 512);
+        w.kv_u32(arch + ".expert_count", 256);
+        w.kv_u32(arch + ".expert_used_count", 8);
+    }
+    w.kv_u32(arch + ".vocab_size", 248320);
+    w.kv_u32(arch + ".rope.dimension_count", 64);
+    w.kv_f32(arch + ".rope.freq_base", 10000000.0f);
+    w.kv_f32(arch + ".attention.layer_norm_rms_epsilon", 1e-6f);
+    w.kv_u32(arch + ".full_attention_interval", 4);
+    w.kv_u32(arch + ".ssm.group_count", 16);
+    w.kv_u32(arch + ".ssm.time_step_rank", 32);
+    w.kv_u32(arch + ".ssm.state_size", 128);
+    w.kv_u32(arch + ".ssm.conv_kernel", 4);
+    w.kv_u32(arch + ".nextn_predict_layers", nextn_layers);
     w.kv_u32("tokenizer.ggml.eos_token_id", 248044);
     w.pad_to(32);
     w.write_to(path);
@@ -212,6 +217,23 @@ void test_gguf_probe() {
     SEPPIA_TEST_EQ(det2.config.num_layers, 40);
     SEPPIA_TEST_CHECK(!det2.config.has_mtp);
     SEPPIA_TEST_EQ(det2.config.num_nextn_predict_layers, 0);
+
+    // No expert_count: the dense models. Nothing of the 35B's expert settings may stay, in the config or in the memory plan.
+    const std::filesystem::path gguf_dense = tmp.child("qwen35_dense.gguf");
+    write_synthetic_qwen35_gguf(gguf_dense, 65, 1, true);
+    const ModelConfig dense = models::detect_model(gguf_dense).config;
+    SEPPIA_TEST_EQ(dense.experts, 0);
+    SEPPIA_TEST_EQ(dense.top_k, 0);
+    SEPPIA_TEST_EQ(dense.shared_inter_size, 0);
+    SEPPIA_TEST_EQ(dense.inter_size, 17408);
+    SEPPIA_TEST_EQ(dense.num_layers, 64);
+    SEPPIA_TEST_CHECK(dense.has_mtp);
+    const auto arena = [](const ModelConfig& cfg) {
+        return q35::plan_fixed_arena(cfg, gpu::Facts{}, gpu::Paths{}, false, 8, 1, 1, false);
+    };
+    SEPPIA_TEST_EQ(arena(dense).router_ws.scratch_bytes + arena(dense).router_ws.counter_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(arena(dense).moe_ws.scratch_bytes + arena(dense).moe_ws.counter_bytes, std::size_t{0});
+    SEPPIA_TEST_CHECK(arena(det.config).router_ws.scratch_bytes > 0);
 }
 
 void test_layer_layout_and_kv_sizing() {

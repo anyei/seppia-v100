@@ -64,8 +64,11 @@ inline bool q8_smallk_eligible(const weights::Dense& w) noexcept {
 
 inline bool dp4a_eligible(const weights::Dense& w) noexcept {
     if (w.data == nullptr || w.rows <= 0 || w.cols <= 0) return false;
-    if (!supports_dp4a_format(w.format) || ((w.cols & 255) != 0)) return false;
-    if ((w.cols >> 5) > k_q8_max_blocks) return false;
+    if ((w.cols & 255) != 0 || (w.cols >> 5) > k_q8_max_blocks) return false;
+    // Tiles read the shared 8-bit input in every tile format (iq4_nl too, which has no row-major kernel).
+    // A refused one would convert the input again into the shared slot, without the sums its neighbours need.
+    if (w.layout == weights::DenseLayout::s8tc_16x32) return s8tc_supports_format(w.format);
+    if (!supports_dp4a_format(w.format)) return false;
     using F = weights::DenseFormat;
     if (w.format == F::q8_0) {
         if ((reinterpret_cast<std::uintptr_t>(w.data) & 7u) != 0u) return false;
@@ -187,6 +190,27 @@ struct GemvEpi {
         const std::size_t off = static_cast<std::size_t>(m) * rows + row;
         if (out_bf16 != nullptr) store_dense_bf16(out_bf16, off, v, epi);
         else out_f32[off] = round_bf16(v);
+    }
+};
+
+// Eight equal groups of rows, each with its own piece of the input: x[m][group][cols], out[m][rows].
+template <int M>
+struct GroupedEpi {
+    static constexpr int k_inputs = 8;
+    static constexpr bool k_scatter = true;
+    static constexpr bool k_allow_splitk = false;
+    const __nv_bfloat16* x;
+    int cols;
+    int rows;
+    uint16_t* out_bf16;
+
+    __device__ __forceinline__ int input_of(int row) const { return row / (rows / k_inputs); }
+    __device__ __forceinline__ const __nv_bfloat16* x_of(int i) const {
+        return x + static_cast<std::size_t>(i) * cols;
+    }
+    __device__ __forceinline__ std::size_t x_stride() const { return static_cast<std::size_t>(k_inputs) * cols; }
+    __device__ __forceinline__ void store1(int row, int m, float v) const {
+        store_dense_bf16(out_bf16, static_cast<std::size_t>(m) * rows + row, v, DenseEpilogue{});
     }
 };
 
@@ -460,14 +484,19 @@ __device__ __forceinline__ void dp4a_row_accum(const weights::Dense& w, int phys
                                                const float2* __restrict__ q8_ds, int nblocks,
                                                uint64_t wpol, int lane, float (&acc)[M]) {
     if constexpr (Fmt == weights::DenseFormat::q8_0) {
-        const bool use_512 = (w.scales != nullptr) && ((nchunks & 1) == 0) &&
+        const bool use_512 = (w.scales != nullptr) &&
                              ((nchunks >> 1) >= WarpsPerRow) &&
                              ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
         if (use_512) {
             const int nchunks512 = nchunks >> 1;
+            const std::size_t row_blk = static_cast<std::size_t>(phys_row) * nchunks * 8u;
             for (int cb = sk; cb < nchunks512; cb += WarpsPerRow) {
-                dot512_q8_0_split<M, Evict>(w, phys_row, cb, nchunks512, q8_qs, q8_ds, nblocks,
+                dot_q8_0_split_at<M, Evict>(w, row_blk + cb * 16, cb * 16, q8_qs, q8_ds, nblocks,
                                             wpol, lane, acc);
+            }
+            if ((nchunks & 1) != 0 && nchunks512 % WarpsPerRow == sk) {  // the last 256 values
+                dot_q8_0_split_at<M, Evict, 8>(w, row_blk + nchunks512 * 16, nchunks512 * 16, q8_qs,
+                                               q8_ds, nblocks, wpol, lane, acc);
             }
             return;
         }

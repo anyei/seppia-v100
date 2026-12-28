@@ -1,6 +1,7 @@
 #include "core/perf.h"
 #include "kernels/attn/gqa_prefill_device.cuh"
 #include "kernels/attn/gqa_prefill_sparse_fp8tc.cuh"
+#include "kernels/attn/gqa_prefill_sparse_i8_sm70.h"
 #include "kernels/attn/gqa_prefill_sparse_i8tc.cuh"
 #include "seppia/gpu_facts.h"
 
@@ -1434,12 +1435,17 @@ void run_gqa_prefill_sparse_impl(const GqaPrefill& args, int dense_tokens, int s
         }
         if constexpr (Tag::k_kind == GqaKvKind::int8 && !RotateQOut) {
             const int cc = args.cc > 0 ? args.cc : gqa_device_cc();
-            if (cc >= 80 && can_group_sparse_u8_i8(args, kv_len)) {
+            if (cc >= 70 && can_group_sparse_u8_i8(args, kv_len)) {
+                if (cc < 80) {
+                    launch_gqa_prefill_sparse_i8_sm70(args, dense_tokens, sparse_tokens, kv_len, gate_hs,
+                                                      gate_rs, scale_log2e, stream);
+                    return;
+                }
                 i8tc::launch_i8tc_impl(args, dense_tokens, sparse_tokens, kv_len, gate_hs, gate_rs,
                                        scale_log2e, stream);
                 return;
             }
-            if (cc >= 80) {
+            if (cc >= 70) {
                 perf::state().note(
                     "gqa_i8tc_fallback",
                     "gqa_prefill_sparse int8 fell back to BF16-dequant u8 (kv_len > 129024 or "
@@ -1516,6 +1522,12 @@ void run_gqa_prefill_sparse_impl(const GqaPrefill& args, int dense_tokens, int s
                 static_cast<uint16_t*>(args.out), 0, args.block_table, args.max_pages, nullptr, 0);
         CUDA_CHECK(cudaGetLastError());
     } else {
+        if constexpr (Tag::k_kind == GqaKvKind::int8 && !RotateQOut) {
+            if ((args.cc > 0 ? args.cc : gqa_device_cc()) < 80 &&
+                launch_gqa_prefill_sparse_one_i8_sm70(args, dense_tokens, sparse_tokens, gate_hs, gate_rs, scale_log2e, stream)) {
+                return;
+            }
+        }
         constexpr std::size_t k_smem =
             static_cast<std::size_t>(GqaSparseSmem<Tag::k_is_seal>::k_bytes);
         const dim3 grid(static_cast<unsigned>(sparse_tokens),

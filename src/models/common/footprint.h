@@ -1029,7 +1029,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
         fp.supports_cpu_miss_compute =
             has_moe_weight_tensor && all_moe_mxfp4_row_major && !fp.moe_layers.empty();
         if (fp.supports_cpu_miss_compute) {
-            fp.measure_hybrid_stage_bytes = measure_spill_hybrid_stage_bytes;
+            fp.measure_hybrid_stage_bytes = measure_spill_hybrid_stage_bytes<>;
         }
     }
 

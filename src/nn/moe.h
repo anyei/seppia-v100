@@ -26,6 +26,7 @@ enum class PrefillGemmKind : std::uint8_t {
     mxfp8_120a,
     fp8,
     q8,
+    kq_sm70,
     int8,
     bf16,
 };

@@ -56,6 +56,8 @@ class DeepSeekRuntime final : public ModelRuntime {
     }
     bool has_width(int m) const noexcept override;
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
+    // The context lies in this family's own memory, in one piece; the engine's page list is only counted.
+    bool supports_paged_solo_spec() const noexcept override { return true; }
 
     draft::SharedWeights shared_drafter_weights() const noexcept override;
     std::unique_ptr<draft::Drafter> make_native_drafter(draft::Kind kind,
@@ -105,6 +107,8 @@ class DeepSeekRuntime final : public ModelRuntime {
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
     bool wake_from_ram() override;
     void clear_caches() override;
+    void recover() override;
+    SpillStats spill_stats() const noexcept override;
     KvMemoryStats kv_memory_stats() const noexcept override;
     std::size_t graph_cache_size() const noexcept {  // dead-wiring-ok: test-hook
         return state_ ? state_->graphs.entries.size() : 0;
@@ -114,15 +118,30 @@ class DeepSeekRuntime final : public ModelRuntime {
     struct EncodedImageSlice {
         int begin_pos = 0;
         int end_pos = 0;
-        cuda::DeviceBuffer emb;
+        std::vector<uint16_t> rows;  // [tokens][hidden], bf16
     };
 
     const float* run_step_impl(int m, bool allow_graph, bool record_verify_history = false);
+    // Card memory for the tokens of a prompt that go through the layers together.
+    struct PromptSpan {
+        int rows = 0;
+        cuda::DeviceBuffer x, pre, sel, l20_mask, image_mask, toks, emb;
+        cuda::DeviceBuffer norm_in, post_mix, comb_mix, ids, wts, moe_out;  // only with experts on the CPUs
+
+        void allocate(const ModelConfig& cfg, int mask_stride, int n, bool halves);
+    };
+
     PrefillResult prefill_layer_major(const PrefillRequest& req,
-                                      const std::vector<EncodedImageSlice>& img_embs);
+                                      const std::vector<EncodedImageSlice>& img_embs, int tap_rows,
+                                      __nv_bfloat16* taps);  // taps: of the last tap_rows tokens, 3 * hidden values each
     GraphKey make_graph_key(int m, bool record_taps, bool record_verify_history,
                             int island = -1) const noexcept;
     void reserve_state_engram_stages();
+    void begin_cpu_experts();
+    void end_cpu_experts(int rows);
+    void settle_cpu_experts();
+    // Of the last pass only the first rows were kept; the others do not count as use of their experts.
+    void keep_cpu_expert_rows(int rows) noexcept;
     void ensure_state();
     std::size_t estimate_state_non_kv_bytes(int ctx_tokens) const noexcept;
     void ensure_spec_buffers();
@@ -141,6 +160,10 @@ class DeepSeekRuntime final : public ModelRuntime {
     std::vector<int> verify_widths_{1, 2, 3, 4, 5};
     std::vector<int32_t> pending_tokens_;
     int pending_pos_ = 0;
+    // Rows of the last pass, not yet settled: of the model's own layers or of the drafter's, never both.
+    int cpu_expert_rows_ = 0;
+    int cpu_draft_rows_ = 0;
+    PromptSpan span_;          // with experts on the CPUs: allocated once
     ParkedState device_ckpt_{};
     cuda::DeviceBuffer ckpt_logits_dev_;
     cuda::DeviceBuffer sample_out_dev_;

@@ -499,6 +499,26 @@ void test_native_source_requirements() {
           {"blk.7.nextn.eh_proj.weight", "blk.7.nextn.enorm.weight", "blk.7.nextn.hnorm.weight"});
     check(models::qwen4::native_drafter, Kind::mtp, false,
           {"mtp.fc_embedding.weight", "mtp.fc_hidden.weight", "mtp.layers.0.self_attn.q_proj.weight"});
+    const auto own_file = [](const checkpoint::Bundle& source, const ModelConfig& config) {
+        return models::qwen4::mtp_gguf_block(source) == config.num_layers ? models::qwen4::sidecar_drafter(source) : Kind::none;
+    };
+    const std::vector<std::string> head{"blk.7.nextn.fc_embd.weight", "blk.7.nextn.fc_hid.weight", "blk.7.nextn.enorm.weight",
+                                        "blk.7.nextn.hnorm.weight", "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"};
+    check(own_file, Kind::mtp, true, head);
+    {
+        // "draft.gguf" now holds the complete head: 7 layers before it, width 2.
+        const auto path = tmp.child("draft.gguf");
+        const checkpoint::Bundle source(path);
+        ModelConfig config{};
+        config.num_layers = 7;
+        config.hidden = 2;
+        models::qwen4::check_mtp_file(source, config, path);
+        config.hidden = 4;
+        SEPPIA_TEST_THROWS(models::qwen4::check_mtp_file(source, config, path), std::invalid_argument);
+        config.hidden = 2;
+        config.num_layers = 6;
+        SEPPIA_TEST_THROWS(models::qwen4::check_mtp_file(source, config, path), std::invalid_argument);
+    }
     const auto nemo = [](const checkpoint::Bundle& source, const ModelConfig& config) {
         return models::nemochonk::mtp_projection_stem(source, config.num_layers)
                    ? Kind::mtp : Kind::none;

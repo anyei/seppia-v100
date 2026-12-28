@@ -942,6 +942,15 @@ void test_passthrough_inline_enable_thinking_and_effort_none() {
         SEPPIA_TEST_CHECK(p.text.ends_with("<|im_start|>assistant\n<think>\n"));
         SEPPIA_TEST_CHECK(p.prefill_ids == std::vector<int32_t>{think_open_id});
     }
+    {
+        // Qwen3.8's template: an effort nobody asked for must be undefined, not none.
+        const ChatFormat strict = seppia::test::make_chat_format(
+            k_specials, "{{- reasoning_effort|default('xhigh') -}}", k_qwen35_like);
+        SEPPIA_TEST_CHECK(strict.render(msgs, nullptr, ChatOptions{}).text.starts_with("xhigh"));
+        ChatOptions opts;
+        opts.reasoning_effort = "low";
+        SEPPIA_TEST_CHECK(strict.render(msgs, nullptr, opts).text.starts_with("low"));
+    }
 }
 
 void test_wave_r5_stream_driver_and_utf8(const ChatFormat& qwen, const ChatFormat& ink) {

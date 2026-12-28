@@ -29,7 +29,7 @@ struct Args {
     int k_row_stride = 0;
     std::int64_t pos_offset = 0;
     const std::int64_t* positions = nullptr;
-    int pos_stride = 1;
+    int pos_stride = 1;  // step between tokens without a list; with a list, 0 = count on from its first entry
     int rope_offset = 0;
     bool inverse = false;
     Params params{};

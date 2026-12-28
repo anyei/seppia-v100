@@ -1,5 +1,6 @@
 #include "models/deepseek/probe.h"
 #include "models/deepseek/load.h"
+#include "models/deepseek/dspark.h"
 
 #include "core/check.h"
 #include "core/checkpoint.h"
@@ -9,6 +10,7 @@
 #include "core/memory.h"
 #include "core/perf.h"
 #include "core/uploader.h"
+#include "kernels/dense/s8tc_sm70.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
@@ -18,17 +20,26 @@
 #include "models/common/stage.h"
 #include "models/common/weight_layout.h"
 #include "models/deepseek/expert_layout.h"
+#include "models/deepseek/host_experts.h"
 
+#include "nn/moe.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <span>
+#include <optional>
+#include <filesystem>
+#include <cstdlib>
+#include <chrono>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -256,7 +267,7 @@ weights::Dense load_dense(LoadedWeights& out, const checkpoint::Bundle& b, const
                           int rows, int cols, Stream stream, Nvfp4Stage& nv_stage,
                           bool allow_missing = false, bool allow_nvfp4_swizzle = false,
                           bool try_narrow_fp8 = false, std::size_t* saved_bytes = nullptr,
-                          DeepSeekLoraCtx* lora_ctx = nullptr) {
+                          DeepSeekLoraCtx* lora_ctx = nullptr, bool split_q8 = true) {
     weights::Dense d{};
     d.rows = rows;
     d.cols = cols;
@@ -324,6 +335,20 @@ weights::Dense load_dense(LoadedWeights& out, const checkpoint::Bundle& b, const
                 return out.gpu_bufs.back().data();
             },
             nv_stage.ensure(), stream, nv_stage.scratch);
+    }
+
+    // Newer cards keep the file's layout: with it one token and up to eight take the same kernel there, with this one not.
+    if (split_q8 && kernels::dense::detail::is_sm70_device() && !has_lora && ti->storage == weights::Storage::q8_0 && cols % 256 == 0) {
+        const auto planes = model::split_q8_planes(rows, cols);
+        out.gpu_bufs.emplace_back(planes.payload_bytes());
+        auto* const values = static_cast<std::byte*>(out.gpu_bufs.back().data());
+        d.format = weights::DenseFormat::q8_0;
+        d.data = values;
+        d.scales = values + static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+        const model::TensorUploadPart part{ti, rows};
+        model::upload_split_q8_0_chunked(std::span<const model::TensorUploadPart>(&part, 1), rows, cols, values, const_cast<void*>(d.scales),
+                                         nv_stage.ensure(), stream);
+        return d;
     }
 
     const auto raw = b.read_bytes(ti->name);
@@ -429,6 +454,172 @@ std::vector<std::string> load_vocab_pieces(const checkpoint::Bundle& bundle) {
         return pieces;
     } catch (...) {
         return {};
+    }
+}
+
+// The experts of a DSpark drafter in a file of its own: more layers of the same CPU pool.
+struct DrafterExperts {
+    HostExpertShape shape{};
+    std::shared_ptr<HostExperts> host;
+};
+
+std::optional<DrafterExperts> load_drafter_experts(const RuntimeConfig& cfg, const ModelConfig& mc, const NodeRows& split,
+                                                   const std::optional<std::filesystem::path>& keep) {
+    if (!cfg.drafter_path.has_value() || cfg.drafter_path->empty()) return std::nullopt;
+    const checkpoint::Bundle bundle(*cfg.drafter_path);
+    if (!is_dspark_gguf(bundle)) return std::nullopt;
+    DrafterExperts d{};
+    d.shape.inter = mc.inter_size;
+    d.shape.hidden = mc.hidden;
+    d.shape.in_row = static_cast<std::size_t>(mc.hidden) / 32u * 17u;
+    d.shape.down_row = static_cast<std::size_t>(mc.inter_size) / 32u * 17u;
+    d.shape.is_mxfp4 = true;
+    std::vector<HostExpertSource> sources;
+    for (int l = 0;; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const std::array<const checkpoint::TensorInfo*, 3> ti{bundle.find(p + "ffn_gate_exps.weight"),
+                                                              bundle.find(p + "ffn_up_exps.weight"),
+                                                              bundle.find(p + "ffn_down_exps.weight")};
+        if (ti[0] == nullptr) break;
+        HostExpertSource src{};
+        for (std::size_t i = 0; i < 3; ++i) {
+            SEPPIA_CHECK(ti[i] != nullptr && ti[i]->storage == weights::Storage::mxfp4 && ti[i]->mapped,
+                         "deepseek: the drafter's experts must be MXFP4");
+            const std::size_t one = i < 2 ? d.shape.half_bytes() : d.shape.w2_bytes();
+            const int experts = static_cast<int>(ti[i]->bytes / one);
+            if (d.shape.experts == 0) d.shape.experts = experts;
+            SEPPIA_CHECK(experts == d.shape.experts && experts > k_dspark_vram_slots &&
+                             ti[i]->bytes == one * static_cast<std::size_t>(experts),
+                         "deepseek: unexpected size of the drafter's experts");
+            src.file[i] = ti[i]->mapped;
+            src.offset[i] = static_cast<std::size_t>(ti[i]->file_offset);
+        }
+        sources.push_back(src);
+    }
+    SEPPIA_CHECK(!sources.empty(), "deepseek: the drafter has no experts");
+    d.shape.layers = checked::narrow<int>(sources.size());
+    std::optional<std::filesystem::path> keep_draft;
+    if (keep) keep_draft = std::filesystem::path(keep->string() + ".draft");
+    d.host = HostExperts::load(sources, d.shape, split, keep_draft);
+    return d;
+}
+
+void load_cpu_experts(LoadedWeights& out, const RuntimeConfig& cfg,
+                      std::span<const LayerExpertMeta> metas, std::span<const std::size_t> layers,
+                      Stream stream) {
+    const ModelConfig& mc = out.cfg;
+    HostExpertShape shape{};
+    shape.layers = checked::narrow<int>(layers.size());
+    shape.experts = mc.experts;
+    shape.inter = mc.inter_size;
+    shape.hidden = mc.hidden;
+    shape.in_row = static_cast<std::size_t>(mc.hidden) / 32u * 17u;
+    shape.down_row = static_cast<std::size_t>(mc.inter_size) / 32u * 17u;
+    shape.is_mxfp4 = true;  // can_compute_on_cpu lets nothing else through
+    std::vector<HostExpertSource> sources;
+    for (const std::size_t l : layers) {
+        const LayerExpertMeta& em = metas[l];
+        SEPPIA_CHECK(em.layout.plane_strides[0] == shape.w13_bytes() &&
+                         em.layout.plane_strides[3] == shape.w2_bytes(),
+                     "deepseek: unexpected expert size");
+        HostExpertSource src{};
+        const std::array<const checkpoint::TensorInfo*, 3> ti{em.w1_ti, em.w3_ti, em.w2_ti};
+        for (std::size_t p = 0; p < 3; ++p) {
+            src.file[p] = ti[p]->mapped;
+            src.offset[p] = static_cast<std::size_t>(ti[p]->file_offset);
+        }
+        sources.push_back(src);
+    }
+    // SEPPIA_KEEP_EXPERTS: a file in a RAM file system, so that the next start need not read the disk.
+    std::optional<std::filesystem::path> keep;
+    if (const char* p = std::getenv("SEPPIA_KEEP_EXPERTS"); p != nullptr && *p != 0) keep = p;
+    const auto t0 = std::chrono::steady_clock::now();
+    const NodeRows split = NodeRows::even(os::probe_cpu_topology());
+    const std::shared_ptr<HostExperts> host =
+        HostExperts::load(sources, shape, split, keep);
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    SpillMoeConfig scfg{};
+    scfg.device_id = cfg.memory_plan.cards.empty() ? 0 : cfg.memory_plan.cards[0].device_id;
+    scfg.max_decode_rows = k_spill_max_decode_rows;
+    scfg.is_wddm = os::k_is_windows;
+    scfg.pool_plan = split_pool_near_card(split, scfg.device_id);
+    scfg.use_vmm = false;
+    scfg.use_staged_prefill = false;
+    scfg.host_owners.push_back(host);
+    int slots = 0;
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        SpillMoeLayerDesc desc{};
+        desc.layer = static_cast<int>(layers[i]);
+        desc.vram_slots = cfg.memory_plan.expert_layers.at(layers[i]).primary_vram_slots;
+        desc.w13_stride_bytes = shape.w13_bytes();
+        desc.w2_stride_bytes = shape.w2_bytes();
+        desc.host_experts.w13_format = weights::ExpertFormat::mxfp4;
+        desc.host_experts.w2_format = weights::ExpertFormat::mxfp4;
+        desc.host_experts.gate_up = weights::GateUpLayout::split;
+        desc.host_experts.w13 = host->w13(static_cast<int>(i));
+        desc.host_experts.w2 = host->w2(static_cast<int>(i));
+        desc.shape = nn::moe_shape(mc, false);
+        desc.is_host_unpinned = true;
+        scfg.layers.push_back(desc);
+        slots += desc.vram_slots;
+    }
+    const auto drafter = load_drafter_experts(cfg, mc, split, keep);
+    if (drafter) {
+        ModelConfig dc = mc;
+        dc.experts = drafter->shape.experts;
+        dc.top_k = k_mtp_top_k;
+        out.drafter_spill_index = static_cast<int>(scfg.layers.size());
+        out.drafter_spill_layers = drafter->shape.layers;
+        scfg.host_owners.push_back(drafter->host);
+        for (int i = 0; i < drafter->shape.layers; ++i) {
+            SpillMoeLayerDesc desc = scfg.layers.front();
+            desc.layer = mc.num_layers + i;
+            desc.vram_slots = k_dspark_vram_slots;
+            desc.host_experts.w13 = drafter->host->w13(i);
+            desc.host_experts.w2 = drafter->host->w2(i);
+            desc.shape = nn::moe_shape(dc, false);
+            desc.is_drafter_layer = true;
+            scfg.layers.push_back(desc);
+        }
+    }
+    out.spill_moe = SpillMoe::create(scfg, cfg.facts, stream);
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        LayerWeights& lw = out.layers[layers[i]];
+        lw.experts = out.spill_moe->layer_gpu_view(static_cast<int>(i));
+        lw.spill_index = static_cast<int>(i);
+    }
+    // Step graphs ring the CPU side and wait for it; the runtime opens its window around them.
+    out.supports_in_graph_experts = true;
+    char msg[200];
+    std::snprintf(msg, sizeof(msg),
+                  "deepseek: CPU experts active (%zu layers, %d on the card, %.1f GiB in RAM, %s in %.1f s)",
+                  layers.size(), slots, static_cast<double>(host->bytes()) / k_gib_bytes,
+                  host->was_kept() ? "found" : "read", sec);
+    log::info(msg);
+    if (drafter) {
+        std::snprintf(msg, sizeof(msg), "deepseek: drafter experts in the CPU pool (%d layers, %.1f GiB in RAM, %s)",
+                      drafter->shape.layers, static_cast<double>(drafter->host->bytes()) / k_gib_bytes,
+                      drafter->host->was_kept() ? "found" : "read");
+        log::info(msg);
+        if (drafter->host->blocks_outside_f16() != 0) {
+            log::warn("deepseek: " + std::to_string(drafter->host->blocks_outside_f16()) +
+                      " expert blocks of the drafter have a scale outside f16");
+        }
+    }
+    out.are_experts_f16 = host->blocks_outside_f16() == 0;
+    if (!out.are_experts_f16) {
+        log::warn("deepseek: " + std::to_string(host->blocks_outside_f16()) +
+                  " expert blocks have a scale outside f16; long prompts are read the slower way");
+    }
+    if (host->misplaced() > 0.02) {
+        std::snprintf(msg, sizeof(msg),
+                      "deepseek: %.0f %% of the experts' RAM is on the wrong CPU, writing will be slower. Free RAM on "
+                      "both CPUs, run with SYS_NICE, and remove a kept expert file",
+                      100.0 * host->misplaced());
+        log::warn(msg);
+    } else if (host->misplaced() < 0.0) {
+        log::warn("deepseek: cannot tell which CPU holds the experts' RAM; in a container, run with SYS_NICE");
     }
 }
 
@@ -566,26 +757,26 @@ void LoadedWeights::wake_from_ram(Stream stream) {
     SEPPIA_CHECK(sleep_backup.size() == gpu_bufs.size() &&
                      sleep_old_ptrs.size() == gpu_bufs.size(),
                  "deepseek::wake_from_ram: backup mismatch");
-    std::unordered_map<const void*, void*> remap;
-    remap.reserve(gpu_bufs.size() * 2u);
+    struct Moved { std::size_t bytes; void* now; };
+    std::map<const std::byte*, Moved> moved;  // by old start; some pointers lie inside a buffer (scales behind their values)
     for (std::size_t i = 0; i < gpu_bufs.size(); ++i) {
         const std::size_t n = sleep_backup[i].size();
         if (n == 0) continue;
         gpu_bufs[i] = cuda::DeviceBuffer(n);
         CUDA_CHECK(cudaMemcpyAsync(gpu_bufs[i].data(), sleep_backup[i].data(), n,
                                    cudaMemcpyHostToDevice, stream));
-        if (sleep_old_ptrs[i] != nullptr) remap[sleep_old_ptrs[i]] = gpu_bufs[i].data();
+        if (sleep_old_ptrs[i] != nullptr) moved[static_cast<const std::byte*>(sleep_old_ptrs[i])] = {n, gpu_bufs[i].data()};
     }
-    auto fix_void = [&](const void*& p) {
-        if (p == nullptr) return;
-        if (auto it = remap.find(p); it != remap.end()) p = it->second;
+    const auto now_at = [&](const void* p) -> const void* {
+        const auto* const at = static_cast<const std::byte*>(p);
+        auto it = moved.upper_bound(at);
+        if (p == nullptr || it == moved.begin()) return p;
+        --it;
+        const auto off = static_cast<std::size_t>(at - it->first);
+        return off < it->second.bytes ? static_cast<const std::byte*>(it->second.now) + off : p;
     };
-    auto fix_f32 = [&](const float*& p) {
-        if (p == nullptr) return;
-        if (auto it = remap.find(static_cast<const void*>(p)); it != remap.end()) {
-            p = static_cast<const float*>(it->second);
-        }
-    };
+    auto fix_void = [&](const void*& p) { p = now_at(p); };
+    auto fix_f32 = [&](const float*& p) { p = static_cast<const float*>(now_at(p)); };
     auto fix_dense = [&](weights::Dense& d) {
         fix_void(d.data);
         fix_void(d.scales);
@@ -635,12 +826,7 @@ void LoadedWeights::wake_from_ram(Stream stream) {
             fix_void(lw.experts.w2_scale);
             fix_f32(lw.experts.w2_factor);
         }
-        auto fix_u16 = [&](const uint16_t*& p) {
-            if (p == nullptr) return;
-            if (auto it = remap.find(static_cast<const void*>(p)); it != remap.end()) {
-                p = static_cast<const uint16_t*>(it->second);
-            }
-        };
+        auto fix_u16 = [&](const uint16_t*& p) { p = static_cast<const uint16_t*>(now_at(p)); };
         for (int i = 0; i < lw.expert_lora.n_w1; ++i) {
             fix_u16(lw.expert_lora.w1[i].a);
             fix_u16(lw.expert_lora.w1[i].b);
@@ -699,7 +885,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
     DeepSeekLoraCtx* const lctx = lora_ctx.stack != nullptr ? &lora_ctx : nullptr;
 
     out->embed = load_dense(*out, bundle, gm.embed, v, d, stream, nv_stage, false, false, false, nullptr,
-                            lctx);
+                            lctx, false);
     out->final_norm = load_f32_vec(*out, bundle, gm.final_norm, static_cast<std::size_t>(d), 1.0f,
                                    stream);
     if (gm.lm_head.weight.empty()) {
@@ -718,6 +904,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
     int engram_ord = 0;
     const std::size_t n_engram = std::max<std::size_t>(1, sched.engram_layer_ids.size());
     for (int l = 0; l < n_layers; ++l) {
+        log::progress("load", "done=" + std::to_string(l) + " total=" + std::to_string(n_layers) + " label=weights");
         const bool is_kv_src = sched.is_kv_source(l);
         const bool is_idx_src = sched.is_index_source(l);
         const bool is_eng = sched.is_engram_layer(l);
@@ -726,13 +913,29 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
 
         const int hc = out->cfg.hc_count;
         const int hc_rows = 2 * hc + hc * hc;
-        lw.hc_attn_fn = load_dense(*out, bundle, tm.hc_attn_fn, hc_rows, hc * d, stream, nv_stage, true,
-                                   allow_nvfp4_lt, false, nullptr, lctx);
+        const auto is_plain_f32 = [&](const TensorSlot& slot) {
+            const checkpoint::TensorInfo* ti = slot.weight.empty() ? nullptr : bundle.find(slot.weight);
+            return ti != nullptr && ti->storage == weights::Storage::f32 &&
+                   !(lctx != nullptr && lctx->stack != nullptr &&
+                     lora::has_entries(*lctx->stack, lora::Apply::fold, slot.weight));
+        };
+        lw.is_hc_fn_f32 = is_plain_f32(tm.hc_attn_fn) && is_plain_f32(tm.hc_ffn_fn);
+        const auto load_hc_fn = [&](const TensorSlot& slot) {
+            if (!lw.is_hc_fn_f32) {
+                return load_dense(*out, bundle, slot, hc_rows, hc * d, stream, nv_stage, true, allow_nvfp4_lt, false,
+                                  nullptr, lctx);
+            }
+            weights::Dense fn{};
+            fn.rows = hc_rows;
+            fn.cols = hc * d;
+            fn.data = load_f32_vec(*out, bundle, slot, static_cast<std::size_t>(hc_rows) * hc * d, 0.0f, stream);
+            return fn;
+        };
+        lw.hc_attn_fn = load_hc_fn(tm.hc_attn_fn);
         lw.hc_attn_bias = load_f32_vec(*out, bundle, tm.hc_attn_bias,
                                        static_cast<std::size_t>(hc_rows), 0.0f, stream);
         lw.hc_attn_scale = load_hc_scale(*out, bundle, tm.hc_attn_scale, hc, 0.01f, stream);
-        lw.hc_ffn_fn = load_dense(*out, bundle, tm.hc_ffn_fn, hc_rows, hc * d, stream, nv_stage, true,
-                                  allow_nvfp4_lt, false, nullptr, lctx);
+        lw.hc_ffn_fn = load_hc_fn(tm.hc_ffn_fn);
         lw.hc_ffn_bias = load_f32_vec(*out, bundle, tm.hc_ffn_bias,
                                       static_cast<std::size_t>(hc_rows), 0.0f, stream);
         lw.hc_ffn_scale = load_hc_scale(*out, bundle, tm.hc_ffn_scale, hc, 0.01f, stream);
@@ -899,6 +1102,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
     nv_stage.drain();
     cuda::sync_setup(stream);
 
+    std::vector<std::size_t> cpu_layers;
     std::vector<ExpertLayerDesc> tier_descs;
     tier_descs.reserve(expert_metas.size());
     for (const auto& em : expert_metas) {
@@ -907,6 +1111,11 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         if (lp.primary_vram_slots == em.layout.experts) {
             lw.experts = load_experts_resident(*out, bundle, em, out->cfg.experts, d,
                                                out->cfg.inter_size, stream, nv_stage);
+            continue;
+        }
+        if (cfg.memory_plan.resolved_spill_mode == SpillMode::hybrid) {
+            SEPPIA_CHECK(can_compute_on_cpu(em), "deepseek: experts of this format cannot run on the CPU");
+            cpu_layers.push_back(static_cast<std::size_t>(lp.layer));
             continue;
         }
         ExpertLayerDesc desc{};
@@ -940,6 +1149,8 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         lw.experts_offloaded = true;
         tier_descs.push_back(desc);
     }
+
+    if (!cpu_layers.empty()) load_cpu_experts(*out, cfg, expert_metas, cpu_layers, stream);
 
     if (!tier_descs.empty()) {
         int active_dev = 0;
@@ -1016,6 +1227,126 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
 
     nv_stage.drain();
     cuda::sync_setup(stream);
+    return out;
+}
+
+std::unique_ptr<DSparkWeights> load_dspark_gguf(const checkpoint::Bundle& bundle, const LoadedWeights& target, Stream stream) {
+    const gguf::File* const gf = bundle.gguf();
+    SEPPIA_CHECK(gf != nullptr && is_dspark_gguf(bundle), "deepseek::load_dspark_gguf: not a DSpark file");
+    const ModelConfig& cfg = target.cfg;
+    const auto number = [&](const char* key, int64_t fallback) {
+        return checked::narrow<int>(gf->kv_i64(std::string("dflash.") + key).value_or(fallback));
+    };
+    auto out = std::make_unique<DSparkWeights>();
+    out->num_layers = number("block_count", k_mtp_layers);
+    out->hidden = cfg.hidden;
+    out->vocab = cfg.vocab_size;
+    out->experts = out->active_experts = number("expert_count", k_mtp_experts);
+    out->top_k = number("expert_used_count", k_mtp_top_k);
+    out->q_heads = number("attention.head_count", k_q_heads);
+    out->head_dim = number("attention.key_length", k_head_dim);
+    out->q_lora_rank = number("attention.q_lora_rank", k_q_lora_rank);
+    out->o_lora_rank = number("attention.output_lora_rank", k_o_lora_rank);
+    out->o_groups = number("attention.output_group_count", k_o_groups);
+    out->hc_count = number("hyper_connection.count", k_hc_count);
+    out->rms_eps = static_cast<float>(gf->kv_f64("dflash.attention.layer_norm_rms_epsilon").value_or(k_rms_norm_eps));
+    out->routed_scaling_factor = static_cast<float>(gf->kv_f64("dflash.expert_weights_scale").value_or(k_routed_scaling_factor));
+    out->swiglu_limit = cfg.swiglu_limit;
+    SEPPIA_CHECK(number("embedding_length", 0) == cfg.hidden && out->top_k == k_mtp_top_k && out->head_dim == k_head_dim &&
+                     number("attention.sliding_window", 0) == k_dspark_history_rows &&
+                     number("block_size", 0) >= k_dspark_max_draft && number("feed_forward_length", 0) == k_moe_inter_dim &&
+                     number("hyper_connection.sinkhorn_iterations", 0) == k_hc_sinkhorn_iters && number("expert_gating_func", 4) == 4 &&
+                     gf->kv_f64("dflash.rope.freq_base").value_or(k_rope_theta_local) == static_cast<double>(k_rope_theta_local),
+                 "deepseek: a DSpark drafter of another shape than this engine knows");
+    SEPPIA_CHECK(target.spill_moe != nullptr && target.drafter_spill_index >= 0 && target.drafter_spill_layers == out->num_layers,
+                 "deepseek: the drafter's experts are not in the CPU pool; give its file with --drafter-path when the engine starts");
+
+    LoadedWeights tmp{};
+    tmp.cfg = cfg;
+    Nvfp4Stage stage;
+    const int d = cfg.hidden, hc = out->hc_count, hc_rows = 2 * hc + hc * hc;
+    const auto slot = [&](const std::string& name) {
+        SEPPIA_CHECK(bundle.contains(name), ("deepseek: the drafter's file lacks " + name).c_str());
+        TensorSlot t{};
+        t.weight = name;
+        return t;
+    };
+    const auto dense = [&](const std::string& name, int rows, int cols) {
+        const checkpoint::TensorInfo* const ti = bundle.find(slot(name).weight);
+        SEPPIA_CHECK(tensor_numel(*ti) == static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols),
+                     ("deepseek: unexpected shape of " + name).c_str());
+        return load_dense(tmp, bundle, slot(name), rows, cols, stream, stage);
+    };
+    const auto vec = [&](const std::string& name, int count) {
+        SEPPIA_CHECK(tensor_numel(*bundle.find(slot(name).weight)) == static_cast<std::size_t>(count),
+                     ("deepseek: unexpected length of " + name).c_str());
+        return load_f32_vec(tmp, bundle, slot(name), static_cast<std::size_t>(count), 0.0f, stream);
+    };
+
+    out->main_proj = dense("fc.weight", d, out->num_taps * d);
+    out->main_norm = vec("enc.output_norm.weight", d);
+    out->final_norm = vec("output_norm.weight", d);
+    const checkpoint::TensorInfo* const w1 = bundle.find("markov_w1.weight");
+    out->markov_rank = checked::narrow<int>(tensor_numel(*w1) / static_cast<std::size_t>(cfg.vocab_size));
+    out->markov_w1 = dense("markov_w1.weight", cfg.vocab_size, out->markov_rank);
+    out->markov_w2 = dense("markov_w2.weight", cfg.vocab_size, out->markov_rank);
+    SEPPIA_CHECK(out->markov_w1.format == weights::DenseFormat::bf16 && out->markov_w2.format == weights::DenseFormat::bf16,
+                 "deepseek: the drafter's markov matrices must be bf16 or float");
+    if (bundle.contains("conf_proj.weight")) out->conf_proj = vec("conf_proj.weight", d + out->markov_rank);
+    SEPPIA_CHECK(!bundle.contains("conf_proj.bias"), "deepseek: the drafter's confidence has a bias, which is not known here");
+
+    out->layers.resize(static_cast<std::size_t>(out->num_layers));
+    for (int l = 0; l < out->num_layers; ++l) {
+        LayerWeights& lw = out->layers[static_cast<std::size_t>(l)];
+        const std::string p = "blk." + std::to_string(l) + ".";
+        lw.is_hc_fn_f32 = true;
+        for (const bool ffn : {false, true}) {
+            const std::string q = p + (ffn ? "hc_ffn_" : "hc_attn_");
+            weights::Dense& fn = ffn ? lw.hc_ffn_fn : lw.hc_attn_fn;
+            fn.rows = hc_rows;
+            fn.cols = hc * d;
+            fn.data = vec(q + "fn.weight", hc_rows * hc * d);
+            (ffn ? lw.hc_ffn_bias : lw.hc_attn_bias) = vec(q + "base.weight", hc_rows);
+            (ffn ? lw.hc_ffn_scale : lw.hc_attn_scale) = load_hc_scale(tmp, bundle, slot(q + "scale.weight"), hc, 0.01f, stream);
+        }
+        lw.input_norm = vec(p + "attn_norm.weight", d);
+        lw.post_attn_norm = vec(p + "ffn_norm.weight", d);
+        lw.wq_a = dense(p + "attn_q_a.weight", out->q_lora_rank, d);
+        lw.q_norm = vec(p + "attn_q_a_norm.weight", out->q_lora_rank);
+        lw.wq_b = dense(p + "attn_q_b.weight", out->q_heads * out->head_dim, out->q_lora_rank);
+        lw.wkv_a = dense(p + "attn_kv.weight", out->head_dim, d);
+        lw.kv_norm = vec(p + "attn_kv_a_norm.weight", out->head_dim);
+        lw.wo_a = dense(p + "attn_output_a.weight", out->o_groups * out->o_lora_rank, out->q_heads * out->head_dim / out->o_groups);
+        lw.wo_b = dense(p + "attn_output_b.weight", d, out->o_groups * out->o_lora_rank);
+        lw.attn_sink = vec(p + "attn_sinks.weight", out->q_heads);
+        const weights::Dense router = dense(p + "ffn_gate_inp.weight", out->experts, d);
+        SEPPIA_CHECK(router.format == weights::DenseFormat::bf16, "deepseek: the drafter's router must be stored unquantized");
+        lw.router_w = router.data;
+        lw.router_bias = vec(p + "exp_probs_b.bias", out->experts);
+        lw.shared_gate = dense(p + "ffn_gate_shexp.weight", k_shared_inter_dim, d);
+        lw.shared_up = dense(p + "ffn_up_shexp.weight", k_shared_inter_dim, d);
+        lw.shared_down = dense(p + "ffn_down_shexp.weight", d, k_shared_inter_dim);
+        lw.spill_index = target.drafter_spill_index + l;
+        lw.experts = target.spill_moe->layer_gpu_view(lw.spill_index);
+    }
+    stage.drain();
+    cuda::sync_setup(stream);
+    out->gpu_bufs = std::move(tmp.gpu_bufs);
+
+    uint64_t h = 14695981039346656037ULL;
+    const auto mix = [&](std::string_view v) {
+        for (const char ch : v) h = (h ^ static_cast<unsigned char>(ch)) * 1099511628211ULL;
+    };
+    for (const auto& t : bundle.tensors()) {
+        mix(t.name);
+        mix(std::to_string(t.file_offset) + ":" + std::to_string(t.bytes));
+    }
+    // The norm vectors are small and differ between two trainings of the same shape.
+    for (const char* name : {"enc.output_norm.weight", "output_norm.weight"}) {
+        const auto raw = bundle.read_bytes(name);
+        mix(std::string_view(reinterpret_cast<const char*>(raw.data()), raw.size()));
+    }
+    out->weights_hash = h;
     return out;
 }
 

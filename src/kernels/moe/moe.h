@@ -174,6 +174,35 @@ void wgemm_down_int8(const Expert& expert, const int8_t* act_i8, const float* ac
 bool wgemm_q8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                         const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
 
+// Q4_K, Q5_K and Q6_K experts on the f16 tensor cores of cards below sm_80. The activations come from quantize_f16: f16 with
+// one power-of-two scale per row, so without rounding. No separate weight factor.
+bool wgemm_kq_sm70_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+                             const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
+
+void quantize_f16(const uint16_t* x_bf16, int rows, int cols, uint16_t* out_f16, float* out_scale,
+                  cudaStream_t stream);
+// For the activations of `work` only, the input of its "down"; other rows stay as they are.
+void quantize_f16_tiles(const uint16_t* act_bf16, int tokens, const RouteWork& work, uint16_t* out_f16, float* out_scale,
+                        cudaStream_t stream);
+
+void wgemm_gate_up_kq_sm70(const Expert& expert, const uint16_t* x_f16, const float* x_scale,
+                           int tokens, const RouteWork& work, uint16_t* act_bf16,
+                           const LaunchPolicy& policy, cudaStream_t stream);
+
+void wgemm_down_kq_sm70(const Expert& expert, const uint16_t* act_f16, const float* act_scale,
+                        int tokens, const RouteWork& work, uint16_t* down_bf16,
+                        const LaunchPolicy& policy, cudaStream_t stream);
+
+// MXFP4 experts the same way, for lists made on the host: work.tiles holds `tiles` entries, tiles_n may be null. Weights and
+// activations are exact if every block's exponent byte is 104 to 128. Down writes f32, pair p to row pair_dst[p].
+bool wgemm_mx_sm70_supported(const Expert& expert, const LaunchPolicy& policy, const Shape& shape) noexcept;
+
+void wgemm_gate_up_mx_sm70(const Expert& expert, const uint16_t* x_f16, const float* x_scale, const RouteWork& work, int tiles,
+                           uint16_t* act_bf16, const LaunchPolicy& policy, cudaStream_t stream);
+
+void wgemm_down_mx_sm70(const Expert& expert, const uint16_t* act_f16, const float* act_scale, const RouteWork& work, int tiles,
+                        float* down, const LaunchPolicy& policy, cudaStream_t stream);
+
 void quantize_q8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8, float* out_ds,
                  cudaStream_t stream);
 

@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <functional>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -811,6 +812,74 @@ void test_int4_quant_and_gemv(GpuContext& ctx) {
         SEPPIA_TEST_CHECK(chk(bf16_download(out128_d), ref_gemv(x_f, w128_ex, sh.m, sh.rows, sh.cols, &init_f, sh.add)));
         SEPPIA_TEST_CHECK(chk(bf16_download(out32_d), ref_gemv(x_f, w32_ex, sh.m, sh.rows, sh.cols, &init_f, sh.add)));
     }
+}
+
+// The same head in s8tc tiles, with equal rows (ties go to the smaller one), and a token alone against the same token in a batch.
+void test_q6k_lm_head_topk_s8tc(GpuContext& ctx) {
+    using Block = seppia::kernels::BlockQ6_K;
+    Rng rng(20261226);
+    constexpr int k_m = 8, k_cols = 2048, k_blk = k_cols / 256;
+    for (const int rows : {40, 5003, 20000}) {
+        std::vector<Block> raw(static_cast<std::size_t>(rows) * k_blk);
+        for (int r = 0; r < rows; ++r) {
+            Block* const row = raw.data() + static_cast<std::size_t>(r) * k_blk;
+            if (r % 7 == 3) {
+                std::copy_n(row - 3 * k_blk, k_blk, row);
+                continue;
+            }
+            for (int b = 0; b < k_blk; ++b) {
+                row[b].d = f32_to_f16(static_cast<float>(0.002 * rng.uniform(0.5, 1.5)));
+                for (uint8_t& v : row[b].ql) v = static_cast<uint8_t>(rng.next() & 0xFFu);
+                for (uint8_t& v : row[b].qh) v = static_cast<uint8_t>(rng.next() & 0xFFu);
+                for (int8_t& s : row[b].scales) s = static_cast<int8_t>(static_cast<int>(rng.next() % 127) - 63);
+            }
+        }
+        DeviceArray<Block> raw_dev(raw);
+        DeviceArray<uint8_t> tiles(seppia::kernels::dense::s8tc_matrix_bytes(weights::DenseFormat::q6_k, rows, k_cols));
+        seppia::kernels::dense::repack_to_s8tc(raw_dev.get(), weights::DenseFormat::q6_k, rows, k_cols, tiles.get(), ctx.stream.get());
+        const weights::Dense w_rows{raw_dev.get(), nullptr, nullptr, nullptr, rows, k_cols, 0, weights::DenseFormat::q6_k};
+        weights::Dense w = w_rows;
+        w.data = tiles.get();
+        w.layout = weights::DenseLayout::s8tc_16x32;
+        DeviceArray<uint16_t> x(to_bf16(randn_bf16(rng, k_m * k_cols, 0.5)));
+        DeviceArray<float> logits(k_m * rows);
+        seppia::kernels::dense::gemv(x.get(), k_m, k_cols, w_rows, logits.get(), ctx.facts, ctx.paths, ctx.stream.get());
+        ctx.sync();
+        const auto want = logits.download();
+        for (const int valid : {rows, rows - 5}) for (const int top_k : {1, 8, 32}) {
+            const int nb = q6k_topk_blocks(valid), nq = k_cols / 32;
+            const auto run = [&](int first, int m) {
+                DeviceArray<int32_t> qs(m * nq * 8), st_ids(m * nb * top_k), ids(m * top_k);
+                DeviceArray<float> qd(m * nq), st_vals(m * nb * top_k), vals(m * top_k);
+                dflash2::kernels::q6k_lm_head_topk(bf16_c(x) + static_cast<std::size_t>(first) * k_cols, m, k_cols, w, valid, top_k,
+                                                   qs.get(), qd.get(), st_vals.get(), st_ids.get(), ctx.stream.get());
+                dflash2::kernels::topk_merge(st_vals.get(), st_ids.get(), m, nb, top_k, 1.0f, 0.0f, ids.get(), vals.get(),
+                                             ctx.stream.get());
+                ctx.sync();
+                return std::pair{ids.download(), vals.download()};
+            };
+            const auto [ids, vals] = run(0, k_m);
+            for (int t = 0; t < k_m; ++t) {
+                const float* const lt = want.data() + static_cast<std::size_t>(t) * rows;
+                std::vector<float> best(lt, lt + valid);
+                std::partial_sort(best.begin(), best.begin() + top_k, best.end(), std::greater<>());
+                const double tol = 6e-3 * std::max(1.0f, std::fabs(best[0]));  // the reference is rounded to bf16
+                for (int k = 0; k < top_k; ++k) {
+                    const int at = t * top_k + k;
+                    SEPPIA_TEST_CHECK(ids[at] >= 0 && ids[at] < valid);
+                    SEPPIA_TEST_NEAR(vals[at], best[k], tol);
+                    SEPPIA_TEST_NEAR(vals[at], lt[ids[at]], tol);
+                    SEPPIA_TEST_CHECK(k == 0 || vals[at - 1] > vals[at] || (vals[at - 1] == vals[at] && ids[at - 1] < ids[at]));
+                }
+            }
+            for (const int t : {0, 5}) {
+                const auto [one_ids, one_vals] = run(t, 1);
+                SEPPIA_TEST_CHECK(std::equal(one_ids.begin(), one_ids.end(), ids.begin() + t * top_k));
+                SEPPIA_TEST_CHECK(std::equal(one_vals.begin(), one_vals.end(), vals.begin() + t * top_k));
+            }
+        }
+    }
+    std::printf("PASS q6k_lm_head_topk, s8tc tiles\n");
 }
 
 void test_q6k_lm_head_topk(GpuContext& ctx) {
@@ -2940,6 +3009,7 @@ int main() {
         test_dflash2_host_codebooks_load_and_fallback(ctx);
         test_int4_quant_and_gemv(ctx);
         test_q6k_lm_head_topk(ctx);
+        test_q6k_lm_head_topk_s8tc(ctx);
         test_q4_lm_head_topk_batched(ctx);
         test_int4_gemv_swiglu(ctx);
         test_universal_q4_lm_head_topk(ctx);

@@ -5,6 +5,7 @@
 #include "gpu/layout.h"
 #include "seppia/expert_types.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -20,6 +21,7 @@
 namespace seppia::models {
 
 inline constexpr int k_max_pool_workers = 32;
+inline constexpr int k_max_split_pool_workers = 256;
 inline constexpr int k_spill_max_decode_rows = 32;
 
 constexpr int spill_decode_wave_rows(int total_rows, int row_offset) noexcept {
@@ -31,8 +33,12 @@ inline constexpr int k_spill_tile_nt = 8;
 inline constexpr int k_spill_prefill_stage_wave_slots = 48;
 inline constexpr std::size_t k_spill_pe128_tail_tokens = 256;
 
-inline std::size_t measure_spill_hybrid_stage_bytes(
+inline constexpr int k_max_prefill_banks = 8;  // waves of missing experts copied ahead while reading
+
+template <int Banks = 2>
+std::size_t measure_spill_hybrid_stage_bytes(
     std::span<const gpu::LayerExpertFootprint> layers, std::span<const int> offloaded_slots) {
+    static_assert(Banks >= 2 && Banks <= k_max_prefill_banks);
     if (layers.size() != offloaded_slots.size()) {
         throw std::invalid_argument("spill: layer and offloaded slot counts differ");
     }
@@ -53,7 +59,7 @@ inline std::size_t measure_spill_hybrid_stage_bytes(
     }
     std::size_t total_bytes = table_bytes;
     for (const std::size_t plane_bytes : max_miss_plane_bytes) {
-        total_bytes = checked::add(total_bytes, checked::mul(2u, plane_bytes));
+        total_bytes = checked::add(total_bytes, checked::mul(static_cast<std::size_t>(Banks), plane_bytes));
     }
     return total_bytes;
 }
@@ -165,7 +171,19 @@ struct ExpertPoolPlan {
     int pinned_numa_node = -1;
     bool is_numa_pinned = false;
     std::vector<std::vector<int>> worker_cpu_sets;
+
+    // Rows of every expert divided over the CPU nodes (see expert_row_begin), so that each node reads only its own
+    // memory. Empty: one list of work for all. The last entry of worker_part is the thread that calls run_layer.
+    std::vector<double> part_end;
+    std::vector<int> worker_part;
+    std::vector<int> caller_cpu_set;
 };
+
+// First row of a part when `rows` rows are divided at the running shares `part_end`; whole groups of 16 rows.
+int expert_row_begin(int rows, std::span<const double> part_end, int part) noexcept;
+// One pinned thread per core in `part_cpus`; the first core of `caller_part` is the caller's.
+ExpertPoolPlan plan_split_expert_pool(std::span<const std::vector<int>> part_cpus,
+                                      std::span<const double> part_end, int caller_part);
 
 ExpertPoolPlan plan_expert_pool(const os::CpuTopology& topo, int gpu_numa_node,
                                 std::size_t host_expert_bytes, std::size_t gpu_numa_free_bytes,
@@ -195,6 +213,10 @@ static_assert(std::is_trivially_copyable_v<CrossoverInput>);
 
 int compute_crossover_tokens(const CrossoverInput& in) noexcept;
 
+// The CPU loops take these experts as they are: MXFP4, or the formats of detail::quant_row_spec by rows of whole blocks with gate
+// and up apart.
+bool can_compute_expert_rows(const kernels::Expert& expert, const kernels::MoeShape& shape) noexcept;
+
 CpuMoeIsa select_cpu_moe_isa(const os::CpuFeatures& features, int rows) noexcept;
 std::pair<int, int> partition_rows_quarter_tail(int total_rows, int parts, int part_idx) noexcept;
 
@@ -213,7 +235,16 @@ namespace detail {
 
 inline constexpr std::size_t k_mxfp4_block_bytes = 17;
 inline constexpr int k_mxfp4_qk = 32;
-inline constexpr int k_max_fused_parts = 4;
+inline constexpr int k_max_fused_parts = 32;
+
+// An expert by columns is computed in parts of 8 groups of 32 columns, whose sums are then added. The number depends on the
+// expert's size only: another number is another order of additions, and a token must not depend on what else is computed.
+// Always even from 16 groups on, so that two CPU nodes get the same share and, for an even number of
+// groups, the cut between them is where `expert_row_begin` has it.
+constexpr int fused_parts(int groups) noexcept {
+    const int parts = std::clamp(groups / 8, 1, k_max_fused_parts);
+    return parts > 1 ? parts & ~1 : 1;
+}
 
 struct FusedColG32Scratch {
     float* out_even = nullptr;
@@ -294,6 +325,9 @@ void mxfp4_matvec_scalar_f32(const uint8_t* w_base, int row_begin, int row_end, 
                              const float* x_f32, int nt, float* y_out, int y_stride) noexcept;
 void mxfp4_matvec_avx2(const uint8_t* w_base, int row_begin, int row_end, int cols,
                        const float* x_f32, int nt, float* y_out, int y_stride) noexcept;
+// The same numbers for tokens that lie anywhere: x[t] and y[t] are the rows of token t.
+void mxfp4_rows_avx2(const uint8_t* w_base, int row_begin, int row_end, int cols, const float* const* x, int nt,
+                     float* const* y) noexcept;
 void mxfp4_matvec_avx512_f32(const uint8_t* w_base, int row_begin, int row_end, int cols,
                              const float* x_f32, int nt, float* y_out, int y_stride) noexcept;
 void mxfp4_matvec_avx512_bf16(const uint8_t* w_base, int row_begin, int row_end, int cols,
@@ -329,6 +363,22 @@ bool warm_down_until_ready(const uint8_t* ptr, std::size_t bytes,
 
 }  // namespace detail
 
+// Many tokens through one layer: expert i has the pairs pair_begin[i] .. pair_begin[i + 1] - 1, pair p is token pair_row[p]
+// and writes out[p * hidden ..]. Put experts with many pairs first.
+struct ExpertBatch {
+    kernels::Expert host_expert{};
+    kernels::MoeShape shape{};
+    std::size_t w13_stride_bytes = 0;
+    std::size_t w2_stride_bytes = 0;
+    int rows = 0;
+    const uint16_t* x_bf16 = nullptr;
+    std::span<const int32_t> experts{};
+    std::span<const int32_t> pair_begin{};
+    std::span<const int32_t> pair_row{};
+    float* out = nullptr;
+    const std::atomic<bool>* cancel = nullptr;  // set: stop soon, results unfinished
+};
+
 class ExpertPool {
   public:
     ExpertPool(const ExpertPoolPlan& plan, int max_hidden, int max_inter,
@@ -345,6 +395,9 @@ class ExpertPool {
                    std::size_t w13_stride_bytes, std::size_t w2_stride_bytes, int rows,
                    std::span<const int32_t> ids_host, std::span<const float> x_host,
                    std::span<float> out_host);
+
+    // Split gate and up, rows as in the file. Buffers grow to the largest batch seen and stay.
+    void run_batch(const ExpertBatch& batch);
 
     int worker_count() const noexcept;
     CpuMoeIsa active_isa(int rows) const noexcept;

@@ -102,7 +102,8 @@ MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx, std::size_t usable_vra
         requested_slots > 1 ? (requested_slots - 1) : (k_mtp_max_batch_slots - 1);
     const MtpRingSizing ring =
         plan_mtp_ring_ctx(slot0_ctx, 16, page_toks, page_bytes, usable_vram_bytes,
-                          rt_.cfg_.facts.vram_bytes, target_extra);
+                          rt_.cfg_.facts.vram_bytes, target_extra,
+                          static_cast<std::size_t>(hc_dim()) * sizeof(uint16_t));
 
     MtpSlotPoolSpec spec{};
     spec.max_slots = k_mtp_max_neural_slots;

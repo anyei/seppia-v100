@@ -151,6 +151,7 @@ struct PrefillMissStage {
     Expert staged_experts{};
     const int32_t* slot_table_dev = nullptr;
     const int32_t* miss_slot_map_dev = nullptr;
+    bool is_reversed = false;  // the last wave first
     int wave_slots = 0;
     int wave_count = 1;
     void* wave_ctx = nullptr;

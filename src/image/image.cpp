@@ -120,6 +120,15 @@ void composite_to_rgb(const std::uint8_t* src, int width_px, int height_px, int 
         std::memcpy(dst, src, rgb.size());
         return;
     }
+    if (alpha_bg == AlphaBg::ignore && (channels == 2 || channels == 4)) {
+        const std::size_t pixel_count = std::size_t(width_px) * height_px;
+        for (std::size_t i = 0; i < pixel_count; ++i, src += channels, dst += 3) {
+            dst[0] = src[0];
+            dst[1] = src[channels == 4 ? 1 : 0];
+            dst[2] = src[channels == 4 ? 2 : 0];
+        }
+        return;
+    }
     if (channels == 1) {
         const std::size_t pixel_count = std::size_t(width_px) * height_px;
         for (std::size_t i = 0; i < pixel_count; ++i, dst += 3) {
@@ -298,6 +307,48 @@ std::pair<int, int> fit(int height_px, int width_px, const GridSpec& grid) {
     }
 }
 
+std::pair<int, int> pad_size(int height_px, int width_px, const GridSpec& grid) {
+    const int patch = grid.patch_px;
+    const int cell = grid.tile_px;
+    const int max_tokens = grid.max_tokens;
+    if (height_px < 1 || width_px < 1 || patch < 1 || cell < patch || cell % patch != 0 || grid.row_extra_tokens != 1 ||
+        grid.image_extra_tokens != 2) {
+        throw std::invalid_argument("image::pad_size: bad grid");
+    }
+    if (max_tokens < 4) throw Error("image token limit is too small");
+    double h = height_px;
+    double w = width_px;
+    if (const double area = h * w; area < grid.min_pixels) {
+        const double ratio = std::pow(grid.min_pixels / area, 0.5);
+        w = std::floor(w * ratio);
+        h = std::floor(h * ratio);
+    }
+    const auto up = [patch](double v) { return std::ceil(v / patch) * patch; };
+    const auto count = [cell](double hh, double ww) { return std::ceil(hh / cell) * (std::ceil(ww / cell) + 1.0) + 2.0; };
+    double best_h = up(h);
+    double best_w = up(w);
+    if (count(best_h, best_w) > max_tokens) {
+        const double r = h / w;
+        const double cols = std::sqrt((max_tokens - 2) / r + 0.25) - 0.5;
+        const double rows = cols * r;
+        if (cols < 1.0) {
+            best_h = double((max_tokens - 2) / 2) * cell;
+            best_w = cell;
+        } else if (rows < 1.0) {
+            best_h = cell;
+            best_w = double(max_tokens - 3) * cell;
+        } else {
+            const double beta = std::min(std::floor(cols) * cell / w, std::floor(rows) * cell / h);
+            best_h = std::floor(h * beta / patch) * patch;
+            best_w = std::floor(w * beta / patch) * patch;
+        }
+    }
+    if (best_h < patch || best_w < patch || count(best_h, best_w) > max_tokens) {
+        throw Error("image exceeds maximum token limit");
+    }
+    return {int(best_h), int(best_w)};
+}
+
 std::string decode_base64(std::string_view text) {
     static constexpr auto k_table = [] {
         std::array<std::int8_t, 256> t{};
@@ -379,7 +430,12 @@ Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
     eff.max_tokens = eff.max_tokens > 0 ? std::min(eff.max_tokens, cap) : cap;
     int out_height_px = height_px;
     int out_width_px = width_px;
-    if (checked_tokens(eff, height_px, width_px) > eff.max_tokens) {
+    if (eff.resize_policy == ResizePolicy::pad_bicubic_u8) {
+        std::tie(out_height_px, out_width_px) = pad_size(height_px, width_px, eff);
+        if (out_height_px != height_px || out_width_px != width_px) {
+            rgb = pad_bicubic_pillow(rgb, height_px, width_px, out_height_px, out_width_px);
+        }
+    } else if (checked_tokens(eff, height_px, width_px) > eff.max_tokens) {
         std::tie(out_height_px, out_width_px) = fit(height_px, width_px, eff);
         if (checked_tokens(eff, out_height_px, out_width_px) > eff.max_tokens) {
             throw Error("image exceeds maximum token limit");

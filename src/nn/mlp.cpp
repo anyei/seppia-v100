@@ -20,7 +20,8 @@ struct SwigluPair {
 SwigluPair resolve_swiglu_pair(const Mlp& mlp, bool allow_null_data) noexcept {
     if (mlp.act != Activation::swiglu) return {};
     if (mlp.is_split_gate()) {
-        if (mlp.fc1.has_bias() || mlp.up.has_bias()) return {};
+        // The fused gate/up kernels have no limit.
+        if (mlp.act_clamp != 0.0f || mlp.fc1.has_bias() || mlp.up.has_bias()) return {};
         return {mlp.fc1.w, mlp.up.w, true};
     }
     if (mlp.act_clamp != 0.0f || mlp.fc1.has_bias()) return {};
@@ -130,7 +131,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bf
                 mlp.up.forward(c, in, up_buf);
                 if (!c.is_measuring()) {
                     kernels::norm::swiglu_split(gate_buf.data, up_buf.data, gate_buf.data,
-                                                gate_buf.numel(), c.stream);
+                                                gate_buf.numel(), c.stream, mlp.act_clamp);
                 }
             }
             act_in = gate_buf;

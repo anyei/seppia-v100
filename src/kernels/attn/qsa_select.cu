@@ -13,7 +13,6 @@ namespace {
 
 using namespace detail;
 
-#ifdef SEPPIA_HAS_SM120A
 int cached_device_cc() {
     static std::array<std::atomic<int>, k_max_cuda_devices> cache{};
     int dev = 0;
@@ -35,7 +34,6 @@ int cached_device_cc() {
     cache[static_cast<std::size_t>(dev)].store(cc, std::memory_order_relaxed);
     return cc;
 }
-#endif
 
 int cached_device_sms() {
     static std::array<std::atomic<int>, k_max_cuda_devices> cache{};
@@ -943,7 +941,8 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
         has_fused_aux ? (static_cast<char*>(args.scratch) + aux_off) : nullptr;
 
     if (grid_blocks > 0) {
-        launch_qsa_score_blocks(args, max_blocks, grid_blocks, sms, scores, fused_aux_base, s);
+        launch_qsa_score_blocks(args, max_blocks, grid_blocks, cached_device_cc(), sms, scores, fused_aux_base,
+                                s);
     }
 
     if (has_fused_aux) {

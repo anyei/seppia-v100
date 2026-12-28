@@ -1547,6 +1547,48 @@ void test_hybrid_spill_mode_and_weighted_slots() {
         assert_plan_conservation(p_hyb, disc_dev, fp);
         SEPPIA_TEST_CHECK(p_hyb.has_spilled_experts);
         SEPPIA_TEST_EQ(p_hyb.resolved_spill_mode, SpillMode::hybrid);
+        // A drafter's check rows (more than the CPU experts take) must not turn the choice to reading missing experts over the bus.
+        gpu::PlanRequest req_rows = req;
+        req_rows.has_drafter = true;
+        req_rows.pool_limits = gpu::PoolLimits{.max_slots = 2, .target_active_slots = 2, .max_spec_verify_rows = 128, .max_neural_slots = 2, .hybrid_max_decode_rows = 32, .use_multi_slot_spec = true};
+        const gpu::MemoryPlan p_rows = gpu::plan_memory(disc_dev, host, fp, req_rows);
+        SEPPIA_TEST_EQ(p_rows.resolved_spill_mode, SpillMode::hybrid);
+        SEPPIA_TEST_EQ(p_rows.pool.max_spec_verify_rows, 32);
+        // Saved states that were asked for by number come before the expert cache; otherwise only the first one does.
+        gpu::ModelFootprint fp_states = fp;
+        fp_states.has_slot_checkpoints = true;
+        fp_states.bytes_per_checkpoint = 128 * k_mib;
+        const auto plan_states = [&](int target, int guaranteed) {
+            gpu::PlanRequest r = req;
+            r.pool_limits = gpu::PoolLimits{.max_slots = 1, .target_active_slots = 1, .checkpoint_slots = 32, .target_checkpoint_slots = target,
+                                            .protected_checkpoint_slots = guaranteed, .hybrid_max_decode_rows = 32};
+            const gpu::MemoryPlan p = gpu::plan_memory(disc_dev, host, fp_states, r);
+            assert_plan_conservation(p, disc_dev, fp_states);
+            int places = 0;
+            for (const auto& lp : p.expert_layers) places += lp.primary_vram_slots;
+            return std::pair{p.pool.checkpoint_slots, places};
+        };
+        const auto one = plan_states(1, 1), four = plan_states(4, 4);
+        std::printf("  saved states: %d with %d expert places, %d with %d\n", one.first, one.second, four.first, four.second);
+        SEPPIA_TEST_EQ(one.first, 1);
+        SEPPIA_TEST_EQ(four.first, 4);
+        SEPPIA_TEST_CHECK(four.second < one.second && four.second >= one.second - 72);
+        // They are no reason to move experts off a card that has room for all of them, even if fewer states fit then.
+        for (const std::size_t card_gb : {29u, 30u, 32u, 80u}) {
+            gpu::DeviceSnapshot large = make_dev(0, card_gb, card_gb, false, false, true);
+            large.vmm_granularity_bytes = 2 * k_mib;
+            const std::array<gpu::DeviceSnapshot, 1> large_dev{large};
+            gpu::PlanRequest r = req;
+            r.pool_limits = gpu::PoolLimits{.max_slots = 1, .target_active_slots = 1, .checkpoint_slots = 32, .target_checkpoint_slots = 32,
+                                            .protected_checkpoint_slots = 1, .hybrid_max_decode_rows = 32};
+            const bool spilled = gpu::plan_memory(large_dev, host, fp_states, r).has_spilled_experts;
+            r.pool_limits->protected_checkpoint_slots = 32;
+            const gpu::MemoryPlan p = gpu::plan_memory(large_dev, host, fp_states, r);
+            assert_plan_conservation(p, large_dev, fp_states);
+            std::printf("  %zu GB card: spilled %d, with states asked for %d, %d states\n", card_gb, spilled, p.has_spilled_experts, p.pool.checkpoint_slots);
+            SEPPIA_TEST_EQ(p.has_spilled_experts, spilled);
+            if (card_gb == 80) SEPPIA_TEST_CHECK(!p.has_spilled_experts && p.pool.checkpoint_slots == 32);
+        }
         SEPPIA_TEST_CHECK(p_hyb.spill_mode_fallback_reason.empty());
         for (const auto& lp : p_hyb.expert_layers) {
             SEPPIA_TEST_EQ(lp.fetch_scratch_slots, 0);

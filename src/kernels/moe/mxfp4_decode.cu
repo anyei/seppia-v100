@@ -10,6 +10,7 @@
 #include "kernels/moe/common.cuh"
 #include "kernels/moe/decode_formats.cuh"
 #include "kernels/moe/moe.h"
+#include "kernels/moe/mxfp4_decode_sm70.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -214,8 +215,9 @@ __device__ __forceinline__ void dot_mxfp4_words_smem_multi(
     }
 }
 
-template <bool k_m1>
-__global__ void __launch_bounds__(256, 2)
+// k_m1: a block per slot, also for several tokens (V100); else the tokens of an expert share its blocks.
+template <bool k_m1, int k_per_sm = 2>
+__global__ void __launch_bounds__(256, k_per_sm)
 mxfp4_up_staged_768_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                            const uint8_t* __restrict__ w, int m, int inter, int top_k,
                            uint16_t* __restrict__ out, float act_clamp) {
@@ -279,7 +281,7 @@ mxfp4_up_staged_768_kernel(const uint16_t* __restrict__ x, const int32_t* __rest
     if constexpr (k_m1) {
         if (tid < k_hidden / 8) {
             reinterpret_cast<uint4*>(&s_x[0][0])[tid] =
-                pdl_load_gpu_relaxed_u4(x + static_cast<std::size_t>(tid) * 8u);
+                pdl_load_gpu_relaxed_u4(x + static_cast<std::size_t>(slot / top_k) * k_hidden + static_cast<std::size_t>(tid) * 8u);
         }
         cp_async_commit_wait0();
         __syncthreads();
@@ -1190,6 +1192,7 @@ void launch_mxfp4_down_sparse_col(const uint16_t* act_bf16, int m, const int32_t
                                   const float* wts, const uint8_t* w_ptr, float* out_f32,
                                   const Workspace& ws, const LaunchPolicy& policy,
                                   cudaStream_t stream, const Shape& shape) {
+    if (down_mxfp4_col_sm70(act_bf16, m, idx, wts, w_ptr, out_f32, ws, policy, stream, shape)) return;
     const int n_dtiles = shape.hidden / 64;
     const std::size_t row_bytes = static_cast<std::size_t>(shape.hidden) * sizeof(float);
     const bool has_counters =
@@ -1328,10 +1331,14 @@ void up_mxfp4_decode(const uint16_t* x_bf16, int m, const int32_t* idx, const Ex
                  "moe::up_mxfp4_decode: unsupported shape or expert");
     const auto* w_ptr = static_cast<const uint8_t*>(expert.w13);
     const UpActMode mode = resolve_up_act_mode(expert.gate_up, shape);
+    if (mode == UpActMode::nongated_sqrelu_tanh && up_mxfp4_sm70(x_bf16, m, idx, w_ptr, out_bf16, policy, stream, shape)) return;
     if (mode == UpActMode::nongated_sqrelu_tanh && shape.hidden == 768 && (shape.inter % 16) == 0) {
         const dim3 grid(static_cast<unsigned>(shape.inter / 16),
                         static_cast<unsigned>(m * shape.top_k));
-        if (m == 1) {
+        if (policy.cc < 80) {  // the bits of a token alone; more, smaller blocks at once: they mostly wait for memory
+            CUDA_CHECK(pdl_launch(mxfp4_up_staged_768_kernel<true, 8>, grid, dim3(256), 0, stream, policy.pdl, x_bf16, idx, w_ptr, m,
+                                  shape.inter, shape.top_k, out_bf16, shape.act_clamp));
+        } else if (m == 1) {
             CUDA_CHECK(pdl_launch(mxfp4_up_staged_768_kernel<true>, grid, dim3(256), 0, stream,
                                   policy.pdl, x_bf16, idx, w_ptr, 1, shape.inter, shape.top_k,
                                   out_bf16, shape.act_clamp));

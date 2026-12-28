@@ -17,22 +17,28 @@
 #include "models/common/spec/round.h"
 #include "models/deepseek/engram.h"
 #include "models/deepseek/forward.h"
+#include "models/deepseek/probe.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
+#include "nn/moe.h"
 #include "seppia/vram.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <numeric>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace seppia::models::deepseek {
@@ -56,6 +62,7 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 
     weights_ = load_weights(cfg_, schedule_, cfg_.facts, stream_.get());
     if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
+        schedule_.vision = vision_config_of(checkpoint::Bundle(*cfg_.vision_path), schedule_.vision);
         vision_ = std::make_unique<VisionEncoder>(
             *cfg_.vision_path, schedule_.vision, weights_->cfg.hidden, cfg_.facts, cfg_.profile.precision.paths,
             stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout);
@@ -112,6 +119,8 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 }
 
 DeepSeekRuntime::~DeepSeekRuntime() noexcept {
+    // Work on the card may wait for the CPUs: let it go before waiting for the card.
+    if (weights_ && weights_->spill_moe) weights_->spill_moe->abort();
     if (state_) state_->clear_graphs();
     if (stream_.get() != nullptr) cuda::drain_teardown(stream_.get());
 }
@@ -141,9 +150,26 @@ std::unique_ptr<draft::Drafter> DeepSeekRuntime::make_native_drafter(
     draft::Kind kind, const draft::Settings& settings, int /*max_ctx_tokens*/) {
     if (kind != draft::Kind::dspark) return nullptr;
     const auto path = settings.weights_path.value_or(cfg_.model_path);
-    auto dw = load_dspark_weights(path, weights_->cfg, settings, cfg_.facts, stream_.get());
-    return std::make_unique<DeepSeekDSpark>(std::move(dw), shared_drafter_weights(), settings,
-                                            cfg_.facts, cfg_.profile.precision.paths, stream_.get());
+    const checkpoint::Bundle bundle(path);
+    const bool is_gguf = is_dspark_gguf(bundle);
+    if (is_gguf && weights_->drafter_spill_index < 0) {  // the engine goes on without it, unless the user asked for it
+        log::warn("deepseek: the drafter beside the model needs the model's experts in the CPU pool (--spill-mode=hybrid, MXFP4 experts)");
+        return nullptr;
+    }
+    auto dw = is_gguf ? load_dspark_gguf(bundle, *weights_, stream_.get())
+                      : load_dspark_weights(path, weights_->cfg, settings, cfg_.facts, stream_.get());
+    DSparkPool pool{};
+    if (is_gguf) {
+        pool.spill = weights_->spill_moe.get();
+        pool.begin = [this] { begin_cpu_experts(); };
+        pool.end = [this](int rows) {
+            // A draft is short and its result is waited for: popular experts are copied during the model's own passes.
+            weights_->spill_moe->after_graph_launch(stream_.get(), false);
+            cpu_draft_rows_ = rows;
+        };
+    }
+    return std::make_unique<DeepSeekDSpark>(std::move(dw), shared_drafter_weights(), settings, cfg_.facts,
+                                            cfg_.profile.precision.paths, stream_.get(), std::move(pool));
 }
 
 std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const noexcept {
@@ -171,6 +197,9 @@ std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const n
     const std::size_t mask_stride =
         static_cast<std::size_t>(std::max(1, (max_comp_any + block_sz - 1) / block_sz));
     total = vram::sat_add(total, static_cast<std::size_t>(k_prefill_chunk_tokens) * mask_stride);
+    if (weights_->spill_moe && mask_stride > k_span_mask_bytes) {  // the footprint counts k_span_mask_bytes per token of a span
+        total = vram::sat_add(total, static_cast<std::size_t>(std::min(ctx_tokens, prompt_span_tokens())) * (mask_stride - k_span_mask_bytes));
+    }
 
     const int hc = mc.hc_count > 0 ? mc.hc_count : k_hc_count;
     total = vram::sat_add(total, static_cast<std::size_t>(k_max_b) * static_cast<std::size_t>(hc) *
@@ -201,6 +230,30 @@ std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const n
     return total;
 }
 
+void DeepSeekRuntime::PromptSpan::allocate(const ModelConfig& cfg, int mask_stride, int n, bool halves) {
+    const auto r = static_cast<std::size_t>(n), h = static_cast<std::size_t>(cfg.hidden) * sizeof(__nv_bfloat16);
+    const auto hc = static_cast<std::size_t>(cfg.hc_count > 0 ? cfg.hc_count : k_hc_count);
+    const auto topk = static_cast<std::size_t>(cfg.indexer_budget > 0 ? cfg.indexer_budget : k_indexer_topk);
+    *this = {};  // free the old ones first
+    x = cuda::DeviceBuffer(r * hc * h);
+    pre = cuda::DeviceBuffer(r * hc * sizeof(float));
+    sel = cuda::DeviceBuffer(r * topk * sizeof(int32_t));
+    l20_mask = cuda::DeviceBuffer(r * static_cast<std::size_t>(std::max(1, mask_stride)));
+    image_mask = cuda::DeviceBuffer(r);
+    toks = cuda::DeviceBuffer(static_cast<std::size_t>(k_prefill_chunk_tokens) * sizeof(int32_t));
+    emb = cuda::DeviceBuffer(static_cast<std::size_t>(k_prefill_chunk_tokens) * h);
+    if (halves) {
+        const auto k = static_cast<std::size_t>(cfg.top_k);
+        norm_in = cuda::DeviceBuffer(r * h);
+        moe_out = cuda::DeviceBuffer(r * h);
+        post_mix = cuda::DeviceBuffer(r * hc * sizeof(float));
+        comb_mix = cuda::DeviceBuffer(r * hc * hc * sizeof(float));
+        ids = cuda::DeviceBuffer(r * k * sizeof(int32_t));
+        wts = cuda::DeviceBuffer(r * k * sizeof(float));
+    }
+    rows = n;
+}
+
 void DeepSeekRuntime::ensure_state() {
     if (state_ != nullptr) return;
     const std::size_t scratch_bytes =
@@ -208,8 +261,24 @@ void DeepSeekRuntime::ensure_state() {
                               k_prefill_chunk_tokens, max_ctx_);
     state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, max_ctx_,
                                             k_step_batch_tokens, scratch_bytes, stream_.get());
+    struct Undo {  // half a state must not look like a whole one
+        DeepSeekRuntime& rt;
+        bool done = false;
+        ~Undo() noexcept {
+            if (done) return;
+            rt.state_.reset();
+            rt.span_ = PromptSpan{};
+        }
+    } undo{*this};
     reserve_state_engram_stages();
+    if (weights_->spill_moe && weights_->are_experts_f16 &&
+        weights_->spill_moe->supports_spans(nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths))) {
+        const int rows = std::max(k_prefill_chunk_tokens, math::align_up(std::min(max_ctx_, prompt_span_tokens()), k_prefill_chunk_tokens));
+        span_.allocate(weights_->cfg, state_->l20_block_mask_stride, rows, true);
+        weights_->spill_moe->prepare_spans(rows, stream_.get());
+    }
     mapped_kv_pages_ = (max_ctx_ + 15) / 16;
+    undo.done = true;
 }
 
 BatchSpec DeepSeekRuntime::batch_spec() const noexcept {
@@ -282,6 +351,11 @@ void DeepSeekRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
                 }
             }
         });
+        // Close the CPU window: its thread would spin until the first request. These passes are no real use of experts.
+        if (cpu_expert_rows_ != 0) {
+            cpu_expert_rows_ = 0;
+            weights_->spill_moe->settle_accepted(0);
+        }
     } catch (...) {
         state_->engram_worker.cancel_noexcept();
         cuda::drain_teardown(state_->engram_copy_stream.get());
@@ -311,10 +385,12 @@ void DeepSeekRuntime::copy_slot(SlotRef dst, SlotRef src) {
     ensure_state();
     if (dst.kind == SlotKind::checkpoint && src.kind == SlotKind::active && src.id == 0) {
         device_ckpt_ = state_->park(stream_.get());
+        if (auto* const ds = dynamic_cast<DeepSeekDSpark*>(bound_drafter_)) ds->save_checkpoint(stream_.get());
         CUDA_CHECK(cudaMemcpyAsync(ckpt_logits_dev_.data(), state_->logits_dev.data(),
                                    ckpt_logits_dev_.bytes(), cudaMemcpyDeviceToDevice, stream_.get()));
     } else if (dst.kind == SlotKind::active && dst.id == 0 && src.kind == SlotKind::checkpoint) {
         state_->restore(device_ckpt_, stream_.get());
+        if (auto* const ds = dynamic_cast<DeepSeekDSpark*>(bound_drafter_)) ds->restore_checkpoint(stream_.get());
         CUDA_CHECK(cudaMemcpyAsync(state_->logits_dev.data(), ckpt_logits_dev_.data(),
                                    ckpt_logits_dev_.bytes(), cudaMemcpyDeviceToDevice, stream_.get()));
     }
@@ -356,7 +432,11 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
     const SamplerGraphKey sk = batch_sampler_.select_graph_key(req, false, false);
     batch_sampler_.emit_apply_and_sample(mut_logits, weights_->cfg.vocab_size, req, stream_.get(),
                                          sk.has_modifiers);
-    return batch_sampler_.download_and_commit(req, stream_.get(), logits, weights_->cfg.vocab_size);
+    BatchResult res =
+        batch_sampler_.download_and_commit(req, stream_.get(), logits, weights_->cfg.vocab_size);
+    // The pass has ended on the card, so this does not wait; it lets the CPU side sleep between requests.
+    settle_cpu_experts();
+    return res;
 }
 
 void DeepSeekRuntime::set_inputs(std::span<const int32_t> tokens, int position) {
@@ -522,6 +602,10 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
 
     auto run_graph = [&](const GraphKey& key, const char* fallback_msg, auto&& launch) {
         auto& metric = (m > 1) ? perf::state().spec_graph : perf::state().decode_graph;
+        if (std::getenv("SEPPIA_ROUND_LOG") != nullptr && state_->graphs.find(key) == nullptr) {
+            std::fprintf(stderr, "new graph: %d tokens, place %d, sources %x, taps %d %d, island %d\n", key.width, key.pos_mode,
+                         key.source_mode_mask, key.record_taps, key.record_verify_history, key.island);
+        }
         model::replay_or_emit(state_->graphs, key, stream_.get(), metric,
                               "decode_graph_fallback", fallback_msg, launch);
     };
@@ -548,10 +632,13 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
             run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths,
                         fargs);
         };
+        begin_cpu_experts();
         run_graph(key, "deepseek: step graph capture failed", launch);
+        end_cpu_experts(m);
         advance_state_after_graph();
         return static_cast<const float*>(state_->logits_dev.data());
     } else if (can_graph && !active_engrams.empty() && islands_clean()) {
+        begin_cpu_experts();  // also waits for the step before, which may still read the staging buffers
         for (std::size_t i = 0; i < active_engrams.size(); ++i) {
             const auto& eng = active_engrams[i];
             const auto& lw = weights_->layers[static_cast<std::size_t>(eng.layer_id)];
@@ -622,6 +709,7 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
             const bool is_last = (i + 1u == active_engrams.size());
             run_island(static_cast<int>(i + 1u), eng.layer_id, l_end, false, is_last, true);
         }
+        end_cpu_experts(m);
 
         advance_state_after_graph();
         return static_cast<const float*>(state_->logits_dev.data());
@@ -644,7 +732,9 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
     fargs.update_cache = true;
     fargs.taps_out_dev = static_cast<__nv_bfloat16*>(state_->taps_dev.data());
     fargs.logits_out_dev = static_cast<float*>(state_->logits_dev.data());
+    begin_cpu_experts();
     run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths, fargs);
+    end_cpu_experts(m);
 
     state_->pos = pending_pos_ + m;
     for (int32_t tok : pending_tokens_) {
@@ -652,6 +742,43 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
         if (state_->recent_tokens.size() > 8u) state_->recent_tokens.erase(state_->recent_tokens.begin());
     }
     return static_cast<const float*>(state_->logits_dev.data());
+}
+
+// The CPU side serves the card from begin until the pass has ended on the card, which the next begin waits for.
+void DeepSeekRuntime::begin_cpu_experts() {
+    if (!weights_->spill_moe) return;
+    settle_cpu_experts();
+    weights_->spill_moe->begin_window(stream_.get());
+}
+
+void DeepSeekRuntime::end_cpu_experts(int rows) {
+    if (!weights_->spill_moe) return;
+    weights_->spill_moe->after_graph_launch(stream_.get());
+    cpu_expert_rows_ = rows;
+}
+
+void DeepSeekRuntime::settle_cpu_experts() {
+    if (!weights_->spill_moe || (cpu_expert_rows_ == 0 && cpu_draft_rows_ == 0)) return;
+    const int rows = std::exchange(cpu_expert_rows_, 0), draft_rows = std::exchange(cpu_draft_rows_, 0);
+    weights_->spill_moe->settle_accepted(rows, draft_rows);
+}
+
+void DeepSeekRuntime::keep_cpu_expert_rows(int rows) noexcept {
+    if (cpu_expert_rows_ > 0) cpu_expert_rows_ = std::clamp(rows, 1, cpu_expert_rows_);
+}
+
+void DeepSeekRuntime::recover() {
+    cpu_expert_rows_ = cpu_draft_rows_ = 0;
+    if (weights_ && weights_->spill_moe) weights_->spill_moe->recover(stream_.get());
+    if (state_) {
+        // A failed step may have left table reads under way: they write the buffers of the next one.
+        state_->engram_worker.cancel_noexcept();
+        cuda::drain_teardown(state_->engram_copy_stream.get());
+    }
+}
+
+SpillStats DeepSeekRuntime::spill_stats() const noexcept {
+    return weights_ && weights_->spill_moe ? weights_->spill_moe->stats() : SpillStats{};
 }
 
 const float* DeepSeekRuntime::run_step(int m) { return run_step_impl(m, true); }
@@ -675,7 +802,8 @@ const float* DeepSeekRuntime::decode_logits(int32_t token, int position) {
 }
 
 PrefillResult DeepSeekRuntime::prefill_layer_major(
-    const PrefillRequest& req, const std::vector<EncodedImageSlice>& img_embs) {
+    const PrefillRequest& req, const std::vector<EncodedImageSlice>& img_embs, int tap_rows,
+                                                   __nv_bfloat16* taps) {
     PrefillResult res{};
     const int total = static_cast<int>(req.tokens.size());
     const ModelConfig& cfg = weights_->cfg;
@@ -688,17 +816,26 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         schedule_.kv_source_layer_ids.empty() ? -1 : schedule_.kv_source_layer_ids.back();
     const int mask_stride = state_->l20_block_mask_stride;
 
-    const std::size_t free_vram = cuda::device_vram_info().free_bytes;
-    const std::size_t per_tok_bytes =
-        static_cast<std::size_t>(hc_count) * hidden * sizeof(__nv_bfloat16) +
-        static_cast<std::size_t>(hc_count) * sizeof(float) +
-        static_cast<std::size_t>(idx_topk) * sizeof(int32_t) +
-        static_cast<std::size_t>(mask_stride) + sizeof(int32_t) + 1u;
-    const std::size_t budget_vram = free_vram > (256u << 20) ? (free_vram - (256u << 20)) / 2u : 0u;
-    const int max_sb = std::clamp(
-        per_tok_bytes > 0 ? static_cast<int>(budget_vram / per_tok_bytes) : 1024, 512, 4096);
+    const bool halves = weights_->spill_moe != nullptr;
+    PromptSpan own;
+    if (!halves) {
+        const std::size_t free_vram = cuda::device_vram_info().free_bytes;
+        const std::size_t budget_vram = free_vram > (256u << 20) ? (free_vram - (256u << 20)) / 2u : 0u;
+        own.allocate(cfg, mask_stride,
+                     std::clamp(static_cast<int>(budget_vram / prompt_span_row_bytes(cfg, mask_stride, false)), 512, 4096), false);
+    }
+    PromptSpan& span = halves ? span_ : own;
+    const int max_sb = span.rows;
+    const auto moe_pol = nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
 
     const std::vector<int32_t> init_recent = state_->recent_tokens;
+
+    std::vector<EngramReader::Table> tables;
+    for (int l = 0; l < num_layers; ++l) {
+        const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(l)];
+        if (lw.has_engram && lw.engram_host.loaded()) tables.push_back({l, &lw.engram_host});
+    }
+    EngramReader engram_reader(std::move(tables), req.tokens, init_recent, max_sb, k_prefill_chunk_tokens);
 
     for (int sb_off = 0; sb_off < total; sb_off += max_sb) {
         if (req.cancel.is_requested()) {
@@ -709,17 +846,8 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         const bool is_last_sb = (sb_off + sb_n == total);
         const int rem_after_sb = total - (sb_off + sb_n);
 
-        cuda::DeviceBuffer carry_x(static_cast<std::size_t>(sb_n) * hc_count * hidden *
-                                   sizeof(__nv_bfloat16));
-        cuda::DeviceBuffer carry_pre(static_cast<std::size_t>(sb_n) * hc_count * sizeof(float));
-        cuda::DeviceBuffer sb_sel(static_cast<std::size_t>(sb_n) * idx_topk * sizeof(int32_t));
-        cuda::DeviceBuffer sb_l20_mask(static_cast<std::size_t>(sb_n) *
-                                       static_cast<std::size_t>(std::max(1, mask_stride)));
-        cuda::DeviceBuffer sb_mask_dev(static_cast<std::size_t>(sb_n));
-        cuda::DeviceBuffer chunk_toks(static_cast<std::size_t>(k_prefill_chunk_tokens) *
-                                      sizeof(int32_t));
-        cuda::DeviceBuffer chunk_emb(static_cast<std::size_t>(k_prefill_chunk_tokens) * hidden *
-                                     sizeof(__nv_bfloat16));
+        cuda::DeviceBuffer &carry_x = span.x, &carry_pre = span.pre, &sb_sel = span.sel, &sb_l20_mask = span.l20_mask;
+        cuda::DeviceBuffer &sb_mask_dev = span.image_mask, &chunk_toks = span.toks, &chunk_emb = span.emb;
 
         std::vector<uint8_t> h_mask(static_cast<std::size_t>(sb_n), 0u);
         std::vector<int32_t> h_safe(static_cast<std::size_t>(sb_n), 0);
@@ -754,13 +882,13 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
                     const int hi = std::min(chunk_end, sl.end_pos);
                     if (lo >= hi) continue;
                     const int count = hi - lo;
-                    const auto* src = static_cast<const __nv_bfloat16*>(sl.emb.data()) +
+                    const auto* src = reinterpret_cast<const __nv_bfloat16*>(sl.rows.data()) +
                                       static_cast<std::size_t>(lo - sl.begin_pos) * hidden;
                     auto* dst = static_cast<__nv_bfloat16*>(chunk_emb.data()) +
                                 static_cast<std::size_t>(lo - chunk_beg) * hidden;
                     CUDA_CHECK(cudaMemcpyAsync(
                         dst, src, static_cast<std::size_t>(count) * hidden * sizeof(uint16_t),
-                        cudaMemcpyDeviceToDevice, stream_.get()));
+                        cudaMemcpyHostToDevice, stream_.get()));
                 }
             }
             auto* dst_x = static_cast<__nv_bfloat16*>(carry_x.data()) +
@@ -785,6 +913,20 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
             const int local_full_beg = std::clamp(gb.full_start - sb_off, 0, sb_n);
             const int local_warm_beg = std::clamp(gb.warm_start - sb_off, 0, sb_n);
             const int local_warm_end = std::clamp(gb.warm_start + gb.warm_rows - sb_off, 0, sb_n);
+
+            const int tap = l - (num_layers - 3);
+            const int tap_beg = std::max(0, total - tap_rows - sb_off);  // first token of the span that the drafter looks at
+            if (tap_rows > 0 && tap >= 0 && tap_beg < sb_n) {
+                const int n = sb_n - tap_beg;
+                nn::Ctx ct = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), stream_.get());
+                auto mean = ct.alloc<__nv_bfloat16>(n, hidden);
+                kernels::norm::mhc::mean_streams(static_cast<const __nv_bfloat16*>(carry_x.data()) +
+                                                     static_cast<std::size_t>(tap_beg) * hc_count * hidden,
+                                                 n, hidden, hc_count, mean.data, stream_.get());
+                ek::write_tap_slice_bf16(mean.data,
+                                         taps + static_cast<std::size_t>(sb_off + tap_beg - (total - tap_rows)) * 3u * hidden, n,
+                                         hidden, tap, 3, stream_.get());
+            }
 
             if (local_warm_end > local_warm_beg) {
                 for (int off = local_warm_beg; off < local_warm_end;
@@ -811,6 +953,21 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
                     : DecoderSuffixBounds{};
             const bool is_kv_src = schedule_.is_kv_source(l);
             const int kv_src_idx = is_kv_src ? schedule_.kv_source_slot(l) : -1;
+
+            const auto rows_of = [&](int off) {
+                const auto o = static_cast<std::size_t>(off), k = o * static_cast<std::size_t>(cfg.top_k);
+                SpanRows r{};
+                r.norm_in = static_cast<__nv_bfloat16*>(span.norm_in.data()) + o * hidden;
+                r.post_mix = static_cast<float*>(span.post_mix.data()) + o * hc_count;
+                r.comb_mix = static_cast<float*>(span.comb_mix.data()) + o * hc_count * hc_count;
+                r.ids = static_cast<int32_t*>(span.ids.data()) + k;
+                r.wts = static_cast<float*>(span.wts.data()) + k;
+                r.moe_out = static_cast<__nv_bfloat16*>(span.moe_out.data()) + o * hidden;
+                return r;
+            };
+            const int spill_index = weights_->layers[static_cast<std::size_t>(l)].spill_index;
+            const bool cut = halves && spill_index >= 0;
+            int moe_beg = sb_n;  // first token of the span whose experts are needed
 
             for (int off = local_full_beg; off < sb_n; off += k_prefill_chunk_tokens) {
                 const int n = std::min(k_prefill_chunk_tokens, sb_n - off);
@@ -843,6 +1000,11 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
                 fargs.do_embed = false;
                 fargs.do_head = false;
                 fargs.skip_ffn = skip_ffn;
+                if (cut && !skip_ffn) {
+                    moe_beg = std::min(moe_beg, off);
+                    fargs.half = LayerHalf::attention;
+                    fargs.span = rows_of(off);
+                }
                 fargs.image_mask_dev =
                     static_cast<const uint8_t*>(sb_mask_dev.data()) + static_cast<std::size_t>(off);
                 fargs.carry_x_dev = static_cast<__nv_bfloat16*>(carry_x.data()) +
@@ -858,6 +1020,7 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
                 fargs.host_tokens =
                     req.tokens.subspan(static_cast<std::size_t>(global_off), static_cast<std::size_t>(n));
                 fargs.prev_tokens = prev_buf;
+                fargs.engram_reader = &engram_reader;
                 fargs.record_taps = false;
                 fargs.compute_logits = false;
                 fargs.allow_prompt_skip = false;
@@ -876,6 +1039,33 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
                 }
             }
 
+            if (moe_beg < sb_n) {
+                const SpanRows r = rows_of(moe_beg);
+                weights_->spill_moe->run_span({spill_index, sb_n - moe_beg, reinterpret_cast<const uint16_t*>(r.norm_in), r.ids, r.wts,
+                                               reinterpret_cast<uint16_t*>(r.moe_out)},
+                                              moe_pol, stream_.get());
+                if (std::getenv("SEPPIA_SPAN_LOG") != nullptr) {
+                    const SpillSpanReport& q = weights_->spill_moe->span_report();
+                    std::fprintf(stderr, "span layer %2d rows %d: %d cached, %d copied (%d experts), %d by the CPUs; card %.0f ms, CPUs %.0f ms, all %.0f ms\n",
+                                 l, sb_n - moe_beg, q.hit_pairs, q.copied_pairs, q.copied_experts, q.cpu_pairs, q.card_s * 1e3,
+                                 q.cpu_s * 1e3, q.total_s * 1e3);
+                }
+                for (int off = moe_beg; off < sb_n; off += k_prefill_chunk_tokens) {
+                    nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), stream_.get());
+                    ForwardArgs fargs{};
+                    fargs.tokens = std::min(k_prefill_chunk_tokens, sb_n - off);
+                    fargs.start_layer = l;
+                    fargs.end_layer = l + 1;
+                    fargs.do_embed = false;
+                    fargs.do_head = false;
+                    fargs.half = LayerHalf::rest;
+                    fargs.span = rows_of(off);
+                    fargs.carry_x_dev = static_cast<__nv_bfloat16*>(carry_x.data()) + static_cast<std::size_t>(off) * hc_count * hidden;
+                    fargs.carry_pre_dev = static_cast<float*>(carry_pre.data()) + static_cast<std::size_t>(off) * hc_count;
+                    run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths, fargs);
+                }
+            }
+
             const auto& lw = weights_->layers[static_cast<std::size_t>(l)];
             if (is_last_sb && lw.experts_offloaded && weights_->expert_tier != nullptr &&
                 lw.expert_tier_index >= 0 && cfg.experts > 0) {
@@ -891,7 +1081,7 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
             if (rem_after_sb > 0 && l == last_kv_src) {
                 const DecoderSuffixBounds next_any = compute_decoder_suffix_bounds(
                     total, l + 1, num_layers, last_kv_src, window_size, 1);
-                if (sb_off + sb_n <= next_any.warm_start) break;
+                if (sb_off + sb_n <= std::min(next_any.warm_start, total - tap_rows)) break;
             }
         }
 
@@ -934,7 +1124,10 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
 
 std::size_t DeepSeekRuntime::vision_encode_scratch_bytes(
     std::span<const PromptImage> images) const {
-    return measure_vision_request(images, vision_.get());
+    if (vision_ == nullptr) return 0;
+    std::size_t need = 0;  // the finished pictures wait in normal memory
+    for (const PromptImage& img : images) need = std::max(need, vision_->work_bytes(img.height_px, img.width_px));
+    return need <= span_.x.bytes() ? 0 : need;
 }
 
 PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
@@ -956,18 +1149,47 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
             (void)VisionVramGuard::acquire(ctx, vision_encode_scratch_bytes(active));
         }
         img_embs.reserve(active.size());
+        settle_cpu_experts();
         for (const auto& img : active) {
-            cuda::DeviceBuffer enc =
-                vision_->encode(img.rgb->data(), img.height_px, img.width_px);
-            const int img_rows =
-                static_cast<int>(enc.bytes() / (static_cast<std::size_t>(hidden) * sizeof(uint16_t)));
-            img_embs.push_back(
-                EncodedImageSlice{img.token_pos, img.token_pos + img_rows, std::move(enc)});
+            if (req.cancel.is_requested()) {
+                res.cancelled = true;
+                return res;
+            }
+            // span_.x is empty until prefill_layer_major() fills it.
+            const auto t0 = std::chrono::steady_clock::now();
+            auto rows = vision_->encode(img.rgb->data(), img.height_px, img.width_px, DeviceSpan{span_.x.data(), span_.x.bytes()},
+                                         req.cancel);
+            if (rows.empty()) {
+                res.cancelled = true;
+                return res;
+            }
+            const int img_rows = static_cast<int>(rows.size() / static_cast<std::size_t>(hidden));
+            if (std::getenv("SEPPIA_SPAN_LOG") != nullptr) {
+                std::fprintf(stderr, "picture %d x %d: %d tokens, %.0f ms, work %zu MiB of %zu\n", img.width_px, img.height_px, img_rows,
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                             vision_->work_bytes(img.height_px, img.width_px) >> 20, span_.x.bytes() >> 20);
+            }
+            img_embs.push_back(EncodedImageSlice{img.token_pos, img.token_pos + img_rows, std::move(rows)});
         }
     }
 
-    if (weights_->has_offloaded_experts && total >= 512 && !req.record_taps) {
-        return prefill_layer_major(req, img_embs);
+    const bool wants_taps = req.record_taps && drafter != nullptr;
+    const int tap_rows = wants_taps ? std::min(total, k_window_tokens) : 0;  // no draft looks further back
+    if ((weights_->has_offloaded_experts && total >= 512) ||
+        (weights_->spill_moe && span_.rows > 0 && total >= k_layer_major_min_tokens)) {
+        settle_cpu_experts();  // spans need the CPUs for themselves
+        cuda::DeviceBuffer taps(static_cast<std::size_t>(tap_rows) * 3u * hidden * sizeof(__nv_bfloat16));
+        res = prefill_layer_major(req, img_embs, tap_rows, static_cast<__nv_bfloat16*>(taps.data()));
+        if (drafter != nullptr && !res.cancelled) {
+            const auto head = static_cast<std::size_t>(total - tap_rows);
+            if (head > 0) drafter->note_prompt(req.tokens.first(head), nullptr, req.start_pos, stream_.get());
+            if (tap_rows > 0) {
+                drafter->note_prompt(req.tokens.subspan(head), static_cast<const uint16_t*>(taps.data()),
+                                     req.start_pos + static_cast<int>(head), stream_.get());
+            }
+            cuda::sync_setup(stream_.get());  // the taps go away here
+        }
+        return res;
     }
 
     const int tail_start = std::max(0, total - k_prompt_skip_tail_tokens);
@@ -986,8 +1208,9 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
         }
         const int n = std::min(k_prefill_chunk_tokens, total - off);
         const bool is_last_chunk = (off + n == total);
+        const bool record_taps = off + n > total - tap_rows;
         const bool skip_chunk =
-            cfg_.allow_prompt_skip && !req.record_taps && (off + n <= tail_start);
+            cfg_.allow_prompt_skip && !record_taps && (off + n <= tail_start);
 
         std::span<const int32_t> tok_span = req.tokens.subspan(static_cast<std::size_t>(off),
                                                                static_cast<std::size_t>(n));
@@ -1024,13 +1247,13 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
                 const int hi = std::min(chunk_end, sl.end_pos);
                 if (lo >= hi) continue;
                 const int count = hi - lo;
-                const auto* src = static_cast<const __nv_bfloat16*>(sl.emb.data()) +
+                const auto* src = reinterpret_cast<const __nv_bfloat16*>(sl.rows.data()) +
                                   static_cast<std::size_t>(lo - sl.begin_pos) * hidden;
                 auto* dst = static_cast<__nv_bfloat16*>(chunk_emb.data()) +
                             static_cast<std::size_t>(lo - chunk_beg) * hidden;
                 CUDA_CHECK(cudaMemcpyAsync(
                     dst, src, static_cast<std::size_t>(count) * hidden * sizeof(uint16_t),
-                    cudaMemcpyDeviceToDevice, stream_.get()));
+                    cudaMemcpyHostToDevice, stream_.get()));
             }
             emb_override = static_cast<const __nv_bfloat16*>(chunk_emb.data());
         }
@@ -1044,7 +1267,7 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
         fargs.image_mask_dev = static_cast<const uint8_t*>(chunk_mask.data());
         fargs.host_tokens = tok_span;
         fargs.prev_tokens = state_->recent_tokens;
-        fargs.record_taps = req.record_taps && drafter != nullptr;
+        fargs.record_taps = record_taps;
         fargs.compute_logits = is_last_chunk;
         fargs.allow_prompt_skip = skip_chunk;
         fargs.update_cache = true;
@@ -1059,7 +1282,9 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
             fargs.logits_out_dev = static_cast<float*>(chunk_logits.data());
         }
 
+        begin_cpu_experts();
         run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths, fargs);
+        end_cpu_experts(n);
         for (auto& src : state_->kv_sources) {
             CUDA_CHECK(cudaMemcpyAsync(src.compress_len_dev.data(), &src.compress_len,
                                        sizeof(int32_t), cudaMemcpyHostToDevice, stream_.get()));
@@ -1074,8 +1299,8 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
                 cudaMemcpyDeviceToDevice, stream_.get()));
         }
 
-        if (drafter != nullptr && req.record_taps) {
-            drafter->note_prompt(tok_span, reinterpret_cast<const uint16_t*>(chunk_taps.data()),
+        if (drafter != nullptr) {
+            drafter->note_prompt(tok_span, record_taps ? reinterpret_cast<const uint16_t*>(chunk_taps.data()) : nullptr,
                                  req.start_pos + off, stream_.get());
         }
 
@@ -1089,6 +1314,7 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
         res.processed_tokens = off + n;
     }
 
+    settle_cpu_experts();
     res.last_logits_dev = static_cast<const float*>(state_->logits_dev.data());
     return res;
 }
@@ -1176,6 +1402,17 @@ SpecStats DeepSeekRuntime::run_spec_decode(
     ensure_state();
 
     ensure_spec_buffers();
+    // However this ends, the CPU side is told: its thread would spin until the next request.
+    struct SettleAtExit {
+        DeepSeekRuntime& rt;
+        ~SettleAtExit() {
+            try {
+                rt.settle_cpu_experts();
+            } catch (const std::exception& e) {
+                log::warn(std::string("deepseek: ") + e.what());
+            }
+        }
+    } settle_at_exit{*this};
     Stream s = stream_.get();
     const int vocab = weights_->cfg.vocab_size;
     nn::Sampler sampler{to_sampling_params(sampling)};
@@ -1335,9 +1572,15 @@ SpecStats DeepSeekRuntime::run_spec_decode(
             continue;
         }
 
-        const int max_k = std::min({4, drafter.max_tokens(), gate.rem_spec - 1, rem_ctx - 1});
+        // Under a grammar a draft is cut at the first word it forbids. With temperature the word after the cut would have to be
+        // drawn from what the drafter left over, not from the model's own scores: no drafts then.
+        const bool has_rules = constraint != nullptr && (gate.constrain_round || constraint->may_activate_within(4));
+        const int max_k = has_rules && sampler.params.temperature > 0.0f
+                              ? 0
+                              : std::min({4, drafter.max_tokens(), gate.rem_spec - 1, rem_ctx - 1});
         int n_draft = 0;
         draft::Proposal prop{};
+        const auto t_draft = std::chrono::steady_clock::now();
         if (max_k > 0) {
             prop = drafter.propose(anchor, pos, sampler.params.temperature,
                                    rng.seed + static_cast<uint64_t>(stats.rounds), s);
@@ -1389,6 +1632,8 @@ SpecStats DeepSeekRuntime::run_spec_decode(
             verify_toks[static_cast<std::size_t>(i + 1)] = spec_draft_tokens_host_[i];
         }
 
+        const auto t_round = std::chrono::steady_clock::now();
+        const double draft_ms = std::chrono::duration<double, std::milli>(t_round - t_draft).count();
         state_->save_draft_checkpoint(pos, m, s);
         set_inputs(std::span<const int32_t>(verify_toks.data(), static_cast<std::size_t>(m)), pos);
         const float* ver_logits = run_step_impl(m, true, true);
@@ -1419,6 +1664,10 @@ SpecStats DeepSeekRuntime::run_spec_decode(
         cuda::sync_download(s);
 
         const int raw_accepted = std::clamp(spec_accept_host_->accepted, 0, n_draft);
+        if (std::getenv("SEPPIA_ROUND_LOG") != nullptr) {
+            std::fprintf(stderr, "round %d tokens, %d accepted, %.1f ms, draft %.1f ms\n", m, raw_accepted,
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_round).count(), draft_ms);
+        }
         const int32_t next_tok = spec_accept_host_->next;
         for (int i = 0; i < raw_accepted; ++i) {
             committed[static_cast<std::size_t>(i)] = spec_draft_tokens_host_[i];
@@ -1435,6 +1684,7 @@ SpecStats DeepSeekRuntime::run_spec_decode(
         const int emit_n = rc.emit_tokens;
         const int round_len = std::min(rc.round_tokens, emit_n);
         const int keep_acc = std::max(0, round_len - 1);
+        keep_cpu_expert_rows(round_len);
 
         if (round_len < m) {
             state_->rollback_draft_checkpoint(pos, m, round_len, s);
@@ -1460,10 +1710,6 @@ SpecStats DeepSeekRuntime::run_spec_decode(
             reinterpret_cast<const uint16_t*>(state_->taps_dev.data()), pos + 1, s);
         pos += round_len;
         anchor = committed[static_cast<std::size_t>(round_len - 1)];
-        if (hook != nullptr && hook->after_round) {
-            (void)hook->after_round(pos, emit_span);
-        }
-
         const bool hit_len = stats.generated_tokens >= max_new_tokens;
         const bool hit_ctx = pos >= max_ctx_;
         const bool hit_cancel =

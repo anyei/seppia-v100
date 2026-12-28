@@ -31,7 +31,11 @@ struct VitMergerConfig {
     int pos_grid = vision_kernels::k_pos_grid;
     float rope_theta = vision_kernels::k_rope_theta;
 
-    static constexpr VitMergerConfig standard_27l() noexcept { return {}; }
+    static constexpr VitMergerConfig standard_27l(int llm_hidden = vision_kernels::k_llm_hidden) noexcept {
+        VitMergerConfig c{};
+        c.llm_hidden = llm_hidden;
+        return c;
+    }
     constexpr bool operator==(const VitMergerConfig&) const noexcept = default;
 };
 

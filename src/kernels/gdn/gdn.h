@@ -349,6 +349,7 @@ struct PrefillConvArgs {
     __nv_bfloat16* out = nullptr;
     int tokens = 0;
     int sms = 0;
+    int cc = 0;  // compute capability; 70..79 selects the V100 kernels
     void* workspace = nullptr;
     std::size_t workspace_bytes = 0;
 };

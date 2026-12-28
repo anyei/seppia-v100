@@ -115,6 +115,9 @@ struct ChatDialect {
     bool inject_json_schema_in_system = false;
     std::string_view image_start{};
     std::string_view image_end{};
+    // Same family, other tool markers: used instead if the model's own template contains variant_marker.
+    std::string_view variant_marker{};
+    const ChatDialect* variant = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<ChatDialect>);

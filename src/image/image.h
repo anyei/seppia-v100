@@ -62,6 +62,10 @@ struct Image {
 
 [[nodiscard]] std::pair<int, int> fit(int height_px, int width_px, const GridSpec& grid);
 
+// Height and width of the finished picture for ResizePolicy::pad_bicubic_u8 (DeepSeek-V4.1: plan_image_grid in image_processor.py).
+// For the size of the source only: on its own result it can give another size.
+[[nodiscard]] std::pair<int, int> pad_size(int height_px, int width_px, const GridSpec& grid);
+
 [[nodiscard]] std::string decode_base64(std::string_view text);
 
 [[nodiscard]] Image decode(std::span<const std::uint8_t> bytes, const Limits& limits = {});
@@ -70,6 +74,12 @@ struct Image {
 
 [[nodiscard]] std::vector<std::uint8_t> reduce(std::span<const std::uint8_t> rgb, int height_px, int width_px,
                                                int out_height_px, int out_width_px);
+
+// Same bytes as Pillow's Image.resize(..., BICUBIC) and ImageOps.pad(..., color=(127, 127, 127)).
+[[nodiscard]] std::vector<std::uint8_t> resize_bicubic_pillow(std::span<const std::uint8_t> rgb, int height_px, int width_px,
+                                                              int out_height_px, int out_width_px);
+[[nodiscard]] std::vector<std::uint8_t> pad_bicubic_pillow(std::span<const std::uint8_t> rgb, int height_px, int width_px,
+                                                           int out_height_px, int out_width_px);
 
 [[nodiscard]] std::vector<float> resize_bicubic_opencv(std::span<const std::uint8_t> rgb, int height_px, int width_px,
                                                        int out_height_px, int out_width_px);

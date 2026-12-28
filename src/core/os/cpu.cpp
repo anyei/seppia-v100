@@ -829,6 +829,7 @@ std::size_t numa_node_free_bytes(int numa_node) noexcept {
         if (!in) return 0;
         std::size_t mem_free_kb = 0;
         std::size_t file_pages_kb = 0;
+        std::size_t shmem_kb = 0;  // counted as file pages, but the kernel cannot drop them
         for (std::string line; std::getline(in, line);) {
             const std::size_t colon = line.find(':');
             if (colon == std::string::npos) continue;
@@ -840,8 +841,9 @@ std::size_t numa_node_free_bytes(int numa_node) noexcept {
             if (!kb.has_value() || *kb < 0) continue;
             if (key.ends_with("MemFree")) mem_free_kb = static_cast<std::size_t>(*kb);
             else if (key.ends_with("FilePages")) file_pages_kb = static_cast<std::size_t>(*kb);
+            else if (key.ends_with(" Shmem")) shmem_kb = static_cast<std::size_t>(*kb);
         }
-        return (mem_free_kb + file_pages_kb) * std::size_t{1024};
+        return (mem_free_kb + file_pages_kb - std::min(shmem_kb, file_pages_kb)) * std::size_t{1024};
     } catch (...) {
         return 0;
     }

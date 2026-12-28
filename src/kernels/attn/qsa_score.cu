@@ -1,4 +1,6 @@
 #include "kernels/attn/qsa_radix.cuh"
+#include "kernels/attn/qsa_score.cuh"
+#include "kernels/attn/qsa_score_sm70.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -49,28 +51,6 @@ __device__ __forceinline__ float subwarp8_reduce_sum(float v) {
     v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
     v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
     return v;
-}
-
-__device__ __forceinline__ int qsa_map_pool_block(const int32_t* __restrict__ block_table,
-                                                  int max_pages, int bpp_shift, int bpp_mask,
-                                                  int b) {
-    if (block_table == nullptr) return b;
-    const int lp = b >> bpp_shift;
-    const int phys_page = (lp >= 0 && lp < max_pages) ? __ldg(block_table + lp) : 0;
-    return (phys_page << bpp_shift) | (b & bpp_mask);
-}
-
-__device__ __forceinline__ float load_qsa_weight(const uint16_t* __restrict__ q_weights_bf16,
-                                                 int mi, int q_heads, int h) {
-    if (q_weights_bf16 == nullptr) return 1.0f;
-    return __bfloat162float(
-        __ushort_as_bfloat16(__ldg(q_weights_bf16 + static_cast<std::size_t>(mi) * q_heads + h)));
-}
-
-__device__ __forceinline__ float finalize_qsa_score(float total, float eff_scale,
-                                                    bool has_weights) {
-    const float s = total * eff_scale;
-    return has_weights ? (s + 0.0f) : (fmaxf(s, 0.0f) + 0.0f);
 }
 
 __global__ void __launch_bounds__(k_score_nt, 4)
@@ -517,7 +497,7 @@ qsa_score_blocks_tc_prefill_kernel(const uint16_t* __restrict__ q_idx,
 
 }  // namespace
 
-void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int grid_blocks, int sms,
+void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int grid_blocks, int cc, int sms,
                              float* scores, char* fused_aux_base, cudaStream_t stream) {
     int bpp_shift = 0;
     int bpp_mask = 0;
@@ -530,6 +510,11 @@ void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int gri
         bpp_mask = bpp - 1;
     }
     const float eff_scale = (args.score_scale > 0.0f) ? args.score_scale : k_rsqrt_d;
+    if (cc < 80 && args.m >= k_score_tc_min_m) {
+        launch_qsa_score_blocks_sm70(args, max_blocks, grid_blocks, eff_scale, bpp_shift, bpp_mask, scores, fused_aux_base,
+                                     stream);
+        return;
+    }
     if (args.m >= k_score_pf_min_m && !args.tree_mode && fused_aux_base == nullptr) {
         const int grid_y = (args.m + k_score_pf_bm - 1) / k_score_pf_bm;
         const int raw_x = (grid_blocks + k_score_pf_bn - 1) / k_score_pf_bn;

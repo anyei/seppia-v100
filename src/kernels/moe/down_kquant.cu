@@ -1,5 +1,6 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "kernels/moe/down_kq_sm70.h"
 #include "kernels/moe/kquant_down_codec.cuh"
 
 #include <cstddef>
@@ -777,7 +778,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
                                   dim3(256), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
                                   conv_state, out_f32, conv_hist_f32));
         }
-    } else if (m >= 4 && policy.cc >= 80 && is_kquant_fast_format(kF)) {
+    } else if (m >= 4 && policy.cc >= 70 && is_kquant_fast_format(kF)) {
         const int nslots = m * k_topk;
         const std::size_t total_blks = static_cast<std::size_t>(nslots) * (kI / 32);
         const std::size_t qs_bytes = math::align_up(total_blks * 8 * sizeof(uint32_t), 256u);
@@ -857,6 +858,10 @@ void down_kquant(const uint16_t* act_bf16, int m, const int32_t* idx, const floa
                  float* conv_hist_f32, const uint64_t* active_tree_mask, const Workspace& ws,
                  const LaunchPolicy& policy, bool use_tree, bool evict_first, bool enable_pdl,
                  cudaStream_t stream) {
+    if (down_kq_sm70(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
+                     use_tree ? active_tree_mask : nullptr, ws, policy, stream)) {
+        return;
+    }
     constexpr int k_h = 2048;
     constexpr int k_i = 512;
     constexpr int k_experts = 256;

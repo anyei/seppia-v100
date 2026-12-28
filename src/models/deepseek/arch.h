@@ -4,6 +4,7 @@
 #include "seppia/model_config.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -23,11 +24,13 @@ inline constexpr int k_q_lora_rank = 1280;
 inline constexpr int k_o_lora_rank = 1024;
 inline constexpr int k_o_groups = 8;
 inline constexpr int k_window_tokens = 128;
-inline constexpr int k_window_ring_slots = 136;
 inline constexpr int k_experts = 384;
 inline constexpr int k_top_k = 6;
 inline constexpr int k_mtp_experts = 128;
 inline constexpr int k_mtp_top_k = 3;
+inline constexpr int k_dspark_vram_slots = 4;  // places on the card per layer of the drafter, when its experts are in the CPU pool
+// Its rings, scratch and draft buffers (96 MiB), and the second set of step graphs that a long text needs (k_step_graph_set).
+inline constexpr std::size_t k_dspark_state_bytes = std::size_t{96 + 140} << 20;
 inline constexpr int k_moe_inter_dim = 2304;
 inline constexpr int k_shared_inter_dim = 2304;
 inline constexpr int k_hc_count = 4;
@@ -46,7 +49,13 @@ inline constexpr int k_kv_bytes_fp8 = 920;
 inline constexpr int k_kv_bytes_fp16 = 3200;
 inline constexpr int k_max_context_tokens = 1048576;
 inline constexpr int k_orig_max_pos = 65536;
+inline constexpr std::size_t k_spill_graph_bytes = std::size_t{136} << 20;
 inline constexpr int k_prefill_chunk_tokens = 256;
+inline constexpr int k_span_tokens = 8192;  // tokens of a prompt that go through a layer together
+inline constexpr int k_span_mask_bytes = 8192;  // block mask per token of a span, for up to 131,072 tokens of context
+inline constexpr int k_layer_major_min_tokens = 64;  // with experts on the CPUs, longer prompts are read layer by layer
+// A piece of a prompt is written to the ring before its tokens look back 128 places: the ring holds both.
+inline constexpr int k_window_ring_slots = k_window_tokens + k_prefill_chunk_tokens;
 
 inline constexpr float k_rms_norm_eps = 1e-6f;
 inline constexpr float k_mhc_rms_eps = 1e-20f;
@@ -77,6 +86,8 @@ inline constexpr int k_vit_head_dim = 64;
 inline constexpr int k_vit_inter = 2816;
 inline constexpr int k_vit_patch_size = 14;
 inline constexpr int k_vit_merge_size = 3;
+inline constexpr int k_vit_seq_align = 64;      // rows of the attention kernel
+inline constexpr int k_vit_chunk_patches = 2048;  // f32 results and the MLP exist for this many patches at a time
 
 inline constexpr image::GridSpec k_vision_grid{
     .tile_px = k_vit_patch_size * k_vit_merge_size,
@@ -84,6 +95,9 @@ inline constexpr image::GridSpec k_vision_grid{
     .image_extra_tokens = 2,
     .min_pixels = 295936,
     .max_tokens = 1024,
+    .resize_policy = image::ResizePolicy::pad_bicubic_u8,
+    .alpha_bg = image::AlphaBg::ignore,
+    .patch_px = k_vit_patch_size,
 };
 
 constexpr ModelConfig default_config() noexcept {

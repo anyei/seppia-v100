@@ -6,8 +6,11 @@
 #include "kernels/dense/dense.h"
 #include "kernels/dense/grouped_proj.h"
 #include "kernels/rope/rope.h"
+#include "models/deepseek/arch.h"
+#include "nn/mla.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1132,6 +1135,295 @@ void test_mla_wave_r6a_graph_and_splitk(GpuContext& ctx, bool fast) {
     }
 }
 
+// A prompt goes in pieces: each piece is written to the window ring, then all its tokens look back. No token may find
+// the row of a later one. Compared with a store that has a place for every token.
+void test_window_ring_holds_a_prompt_piece(GpuContext& ctx) {
+    namespace ds = models::deepseek;
+    constexpr int total = 600, heads = 16, dim = 512;
+    Rng rng(77);
+    std::vector<uint16_t> lat(static_cast<std::size_t>(total) * dim), q(static_cast<std::size_t>(total) * heads * dim);
+    for (auto& v : lat) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.25));
+    for (auto& v : q) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.25));
+    const std::vector<float> sink(heads, 0.15f);
+    DeviceArray<uint16_t> lat_dev(lat), q_dev(q), want(q.size()), got(q.size());
+    DeviceArray<float> sink_dev(sink);
+    for (const auto fmt : {attn::mla::LatentKvFormat::fp16, attn::mla::LatentKvFormat::fp8_fp4}) {
+        const auto pack = fmt == attn::mla::LatentKvFormat::fp16 ? attn::mla::pack_window_fp16 : attn::mla::pack_window_fp8;
+        const std::size_t row = attn::mla::window_row_bytes(fmt);
+        DeviceArray<uint8_t> all(row * total), ring(row * ds::k_window_ring_slots);
+        attn::mla::DualBranchArgs da{};
+        da.attn_sink = sink_dev.get();
+        da.q_heads = heads;
+        da.head_dim = dim;
+        da.rope_dim = 64;
+        da.window_size = ds::k_window_tokens;
+        da.apply_inverse_rope = true;
+        da.rope = attn::mla::RopeSpec{.theta = 160000.0f, .rotary_dim = 64};
+        da.kv_format = fmt;
+        da.precision = attn::mla::PrecisionMode::fp16_tc;
+        pack(lat_dev.get(), total, 0, total, all.get(), ctx.stream.get(), nullptr);
+        for (int off = 0; off < total; off += ds::k_prefill_chunk_tokens) {
+            const int n = std::min(ds::k_prefill_chunk_tokens, total - off);
+            const std::size_t at = static_cast<std::size_t>(off) * heads * dim;
+            pack(lat_dev.get() + static_cast<std::size_t>(off) * dim, n, off, ds::k_window_ring_slots, ring.get(),
+                 ctx.stream.get(), nullptr);
+            da.q_bf16 = q_dev.get() + at;
+            da.batch = n;
+            da.pos_base = off;
+            da.window_cache = all.get();
+            da.ring_slots = total;
+            da.out_bf16 = want.get() + at;
+            attn::mla::dual_branch_prefill(da, ctx.stream.get());
+            da.window_cache = ring.get();
+            da.ring_slots = ds::k_window_ring_slots;
+            da.out_bf16 = got.get() + at;
+            attn::mla::dual_branch_prefill(da, ctx.stream.get());
+        }
+        ctx.sync();
+        SEPPIA_TEST_CHECK(want.download() == got.download());
+    }
+}
+
+// Tokens that are only kept for others to look back at go into the ring as in a full pass, which rotates them with the queries.
+// A step between tokens gives the same rotation as the list of those positions: compressed rows stand two positions apart.
+void test_rotation_step_equals_a_list(GpuContext& ctx) {
+    constexpr int rows = 40, dim = 512, rope_dim = 64, first = 86;
+    Rng rng(79);
+    std::vector<uint16_t> lat(static_cast<std::size_t>(rows) * dim);
+    for (auto& v : lat) v = f32_to_bf16(static_cast<float>(rng.normal()));
+    attn::mla::RopeSpec spec{};
+    spec.rotary_dim = rope_dim;
+    spec.theta = models::deepseek::k_rope_theta_yarn;
+    const auto rotate = [&](auto apply, const std::int64_t* list, std::int64_t offset, int step) {
+        DeviceArray<uint16_t> x(lat);
+        rope::Args r{};
+        r.q = reinterpret_cast<__nv_bfloat16*>(x.get());
+        r.tokens = rows;
+        r.q_heads = 1;
+        r.q_row_stride = dim;
+        r.positions = list;
+        r.pos_offset = offset;
+        r.pos_stride = step;
+        r.rope_offset = dim - rope_dim;
+        r.params = nn::window_rope_params(spec, dim);
+        apply(r, ctx.stream.get());
+        ctx.sync();
+        return x.download();
+    };
+    const auto check = [&](auto apply) {
+        for (const int step : {1, 2}) {
+            std::vector<std::int64_t> at(rows);
+            for (int i = 0; i < rows; ++i) at[static_cast<std::size_t>(i)] = first + static_cast<std::int64_t>(i) * step;
+            DeviceArray<std::int64_t> list(at);
+            SEPPIA_TEST_CHECK(rotate(apply, list.get(), 0, 1) == rotate(apply, nullptr, first, step));
+        }
+        SEPPIA_TEST_CHECK(rotate(apply, nullptr, first, 0) == rotate(apply, nullptr, first, 1));
+        SEPPIA_TEST_CHECK(rotate(apply, nullptr, first, 2) != rotate(apply, nullptr, first, 1));
+    };
+    check(rope::apply_interleaved);
+    check(rope::apply_neox);
+}
+
+void test_stored_rows_equal_a_full_pass(GpuContext& ctx) {
+    namespace ds = models::deepseek;
+    constexpr int rows = 200, heads = 16, dim = 512, rope_dim = 64, pos = 1234;
+    Rng rng(78);
+    std::vector<uint16_t> lat(static_cast<std::size_t>(rows) * dim), q(static_cast<std::size_t>(rows) * heads * dim);
+    for (auto& v : lat) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.25));
+    for (auto& v : q) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.25));
+    attn::mla::RopeSpec spec{};
+    spec.rotary_dim = rope_dim;
+    spec.theta = ds::k_rope_theta_yarn;
+    spec.scale = ds::k_yarn_factor;
+    spec.yarn_beta_fast = ds::k_yarn_beta_fast;
+    spec.yarn_beta_slow = ds::k_yarn_beta_slow;
+    spec.orig_max_pos = ds::k_orig_max_pos;
+    for (const auto fmt : {attn::mla::LatentKvFormat::fp16, attn::mla::LatentKvFormat::fp8_fp4}) {
+        const std::size_t bytes = attn::mla::window_row_bytes(fmt) * ds::k_window_ring_slots;
+        const std::vector<uint8_t> empty(bytes, 0u);
+        DeviceArray<uint8_t> want(empty), got(empty);
+        DeviceArray<uint16_t> lat_full(lat), lat_only(lat), q_dev(q);
+        rope::Args r{};
+        r.q = reinterpret_cast<__nv_bfloat16*>(q_dev.get());
+        r.k = reinterpret_cast<__nv_bfloat16*>(lat_full.get());
+        r.tokens = rows;
+        r.q_heads = heads;
+        r.kv_heads = 1;
+        r.q_row_stride = heads * dim;
+        r.k_row_stride = dim;
+        r.pos_offset = pos;
+        r.rope_offset = dim - rope_dim;
+        DeviceArray<uint8_t> scratch(256);
+        nn::Ctx c = nn::Ctx::over(scratch.get(), 256, ctx.stream.get());
+        nn::DualLatentCacheView view{};
+        view.window_ring = got.get();
+        view.ring_slots = ds::k_window_ring_slots;
+        view.kv_format = fmt;
+        nn::store_window_rows(c, nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(lat_only.get()), rows, dim}, spec, dim, rope_dim, pos, view);
+        r.params = nn::window_rope_params(spec, dim);
+        rope::apply_interleaved(r, ctx.stream.get());
+        const auto pack = fmt == attn::mla::LatentKvFormat::fp16 ? attn::mla::pack_window_fp16 : attn::mla::pack_window_fp8;
+        pack(lat_full.get(), rows, pos, ds::k_window_ring_slots, want.get(), ctx.stream.get(), nullptr);
+        ctx.sync();
+        SEPPIA_TEST_CHECK(want.download() == got.download());
+        SEPPIA_TEST_CHECK(lat_full.download() != lat);  // the rotation does something here
+    }
+}
+
+// Many tokens against exact arithmetic, at the model's shape: window and chosen rows, sink, inverse rotation. A token must
+// get the same bits whatever is computed beside it.
+void test_prefill_against_exact(GpuContext& ctx, bool time) {
+    namespace ds = models::deepseek;
+    constexpr int dim = 512, rope_dim = 64, slots = ds::k_window_ring_slots, window = ds::k_window_tokens, page = 64;
+    Rng rng(4242);
+    const int comp = 1500;
+    std::vector<uint16_t> win(static_cast<std::size_t>(slots) * dim), cmp(static_cast<std::size_t>(comp) * dim);
+    for (auto& v : win) v = f32_to_bf16(static_cast<float>(rng.normal()));
+    for (auto& v : cmp) v = f32_to_bf16(static_cast<float>(rng.normal()));
+    std::vector<int32_t> table(static_cast<std::size_t>(comp / page + 1));
+    for (std::size_t i = 0; i < table.size(); ++i) table[i] = static_cast<int32_t>((i * 7) % table.size());  // 24 pages
+    DeviceArray<uint16_t> win_dev(win), cmp_dev(cmp);
+    DeviceArray<int32_t> table_dev(table);
+    DeviceArray<uint8_t> win_k(static_cast<std::size_t>(slots) * 1024u), cmp_k(table.size() * page * 1024u), cmp_flat(static_cast<std::size_t>(comp) * 1024u);
+    attn::mla::pack_window_fp16(win_dev.get(), slots, 0, slots, win_k.get(), ctx.stream.get());
+    attn::mla::pack_compressed_fp16(cmp_dev.get(), comp, 0, cmp_k.get(), table_dev.get(), page, ctx.stream.get());
+    attn::mla::pack_compressed_fp16(cmp_dev.get(), comp, 0, cmp_flat.get(), nullptr, page, ctx.stream.get());
+    const attn::mla::RopeSpec spec{.theta = 160000.0f, .rotary_dim = rope_dim};
+
+    // split: with scratch memory, so that a token of a small batch is shared by several blocks (cards below sm_80).
+    struct Case { int batch, heads, max_sel; bool list, paged, sink, split = false; int pos = 2990; };
+    std::vector<Case> cases = {{9, 64, 512, true, true, true}, {4, 64, 500, true, false, false}, {5, 16, 40, true, true, true}, {4, 24, 0, false, true, true},
+                               {1, 64, 512, true, true, true, true}, {8, 64, 512, true, true, true, true}, {7, 64, 500, true, false, false, true}, {5, 16, 40, true, true, true, true}, {3, 24, 0, false, true, true, true},
+                               // Texts just begun: nothing or little before, fewer rows than pieces, the window not yet full.
+                               {8, 64, 512, true, true, true, true, 0}, {5, 64, 512, true, true, true, true, 5}, {2, 64, 512, true, true, true, true, 130},
+                               {6, 16, 0, false, true, true, true, 0}, {1, 64, 512, true, true, true, true, 0}};
+    if (time) cases.push_back({256, 64, 512, true, false, true});
+    for (const Case& c : cases) {
+        const int pos_base = c.pos;
+        const std::size_t per = static_cast<std::size_t>(c.heads) * dim;
+        std::vector<uint16_t> q(static_cast<std::size_t>(c.batch) * per);
+        for (auto& v : q) v = f32_to_bf16(static_cast<float>(rng.normal()));
+        std::vector<float> sink(static_cast<std::size_t>(c.heads));
+        for (auto& v : sink) v = static_cast<float>(rng.normal() + 2.0);
+        std::vector<int32_t> sel(static_cast<std::size_t>(c.batch) * static_cast<std::size_t>(std::max(1, c.max_sel)), -1);
+        for (int b = 0; b < c.batch && c.list; ++b) {  // rising, some lists end early, some rows are not there yet
+            const int n = b % 4 == 3 ? c.max_sel / 3 : c.max_sel;
+            for (int i = 0, r = static_cast<int>(rng.uniform(0.0, 4.0)); i < n && r < comp; ++i, r += static_cast<int>(rng.uniform(1.0, 5.0))) sel[static_cast<std::size_t>(b) * c.max_sel + i] = r;
+        }
+        DeviceArray<uint16_t> q_dev(q), out(q.size()), one(per);
+        DeviceArray<float> sink_dev(sink);
+        DeviceArray<int32_t> sel_dev(sel);
+        attn::mla::DualBranchArgs a{};
+        a.q_bf16 = q_dev.get();
+        a.window_cache = win_k.get();
+        a.compressed_cache = c.paged ? cmp_k.get() : cmp_flat.get();
+        a.block_table = c.paged ? table_dev.get() : nullptr;
+        a.page_tokens = page;
+        a.selected_indices = c.list ? sel_dev.get() : nullptr;
+        a.attn_sink = c.sink ? sink_dev.get() : nullptr;
+        a.out_bf16 = out.get();
+        a.batch = c.batch;
+        a.q_heads = c.heads;
+        a.head_dim = dim;
+        a.rope_dim = rope_dim;
+        a.window_size = window;
+        a.ring_slots = slots;
+        a.max_selected = std::max(1, c.max_sel);
+        a.pos_base = pos_base;
+        a.compress_len = comp;
+        a.rope = spec;
+        a.kv_format = attn::mla::LatentKvFormat::fp16;
+        DeviceArray<uint8_t> scratch(c.split ? attn::mla::dual_branch_decode_scratch_bytes(c.batch, c.heads) : 1u);
+        if (c.split) {
+            a.split_scratch = scratch.get();
+            a.split_scratch_bytes = scratch.bytes();
+        }
+        attn::mla::dual_branch_prefill(a, ctx.stream.get());
+        ctx.sync();
+        const std::vector<uint16_t> got = out.download();
+        if (time && c.split && c.max_sel == 512 && c.batch == 8) {
+            std::printf("  1 to 8 tokens, 64 heads, 128 + 512 rows, us:");
+            for (int n = 1; n <= 8; ++n) {
+                attn::mla::DualBranchArgs t = a;
+                t.batch = n;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < 200; ++i) attn::mla::dual_branch_prefill(t, ctx.stream.get());
+                ctx.sync();
+                std::printf(" %.0f", std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 200);
+            }
+            std::printf("\n");
+        }
+        if (c.batch == 256) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 50; ++i) attn::mla::dual_branch_prefill(a, ctx.stream.get());
+            ctx.sync();
+            std::printf("  256 tokens, 64 heads, 128 + 512 rows: %.3f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 50);
+            continue;
+        }
+        double err = 0.0, all = 0.0;
+        for (int b = 0; b < c.batch; ++b) {
+            const int pos = pos_base + b, there = std::min(comp, (pos + 1) / 2);
+            std::vector<const uint16_t*> rows;
+            for (int x = std::max(0, pos - window + 1); x <= pos; ++x) rows.push_back(win.data() + static_cast<std::size_t>(x % slots) * dim);
+            for (int i = 0; i < (c.list ? c.max_sel : there); ++i) {
+                const int r = c.list ? sel[static_cast<std::size_t>(b) * c.max_sel + i] : i;
+                if (r < 0) break;
+                if (r < there) rows.push_back(cmp.data() + static_cast<std::size_t>(r) * dim);
+            }
+            for (int h = 0; h < c.heads; ++h) {
+                const uint16_t* const qr = q.data() + static_cast<std::size_t>(b) * per + static_cast<std::size_t>(h) * dim;
+                std::vector<double> sc(rows.size());
+                double top = c.sink ? sink[static_cast<std::size_t>(h)] : -1e300;
+                for (std::size_t j = 0; j < rows.size(); ++j) {
+                    for (int d = 0; d < dim; ++d) sc[j] += static_cast<double>(bf16_to_f32(qr[d])) * bf16_to_f32(rows[j][d]);
+                    sc[j] /= std::sqrt(512.0);
+                    top = std::max(top, sc[j]);
+                }
+                double sum = c.sink ? std::exp(sink[static_cast<std::size_t>(h)] - top) : 0.0;
+                std::vector<double> o(dim, 0.0);
+                for (std::size_t j = 0; j < rows.size(); ++j) {
+                    const double w = std::exp(sc[j] - top);
+                    sum += w;
+                    for (int d = 0; d < dim; ++d) o[static_cast<std::size_t>(d)] += w * bf16_to_f32(rows[j][d]);
+                }
+                for (int d = 0; d < dim; d += 2) {
+                    double x = o[static_cast<std::size_t>(d)] / sum, y = o[static_cast<std::size_t>(d) + 1] / sum;
+                    if (d >= dim - rope_dim) {
+                        const double w = pos * std::pow(160000.0, -static_cast<double>(d - (dim - rope_dim)) / rope_dim), cs = std::cos(w), sn = std::sin(w);
+                        const double nx = x * cs + y * sn, ny = -x * sn + y * cs;
+                        x = nx;
+                        y = ny;
+                    }
+                    const uint16_t* const g = got.data() + static_cast<std::size_t>(b) * per + static_cast<std::size_t>(h) * dim + d;
+                    err += (bf16_to_f32(g[0]) - x) * (bf16_to_f32(g[0]) - x) + (bf16_to_f32(g[1]) - y) * (bf16_to_f32(g[1]) - y);
+                    all += x * x + y * y;
+                }
+            }
+        }
+        // A token in the middle once more, in a smaller batch.
+        int same = 1;
+        const int few = c.split ? 1 : 4;
+        if (c.batch > few) {
+            attn::mla::DualBranchArgs s2 = a;
+            const int at = c.batch - few;
+            DeviceArray<uint16_t> part(few * per);
+            s2.q_bf16 = q_dev.get() + static_cast<std::size_t>(at) * per;
+            s2.selected_indices = c.list ? sel_dev.get() + static_cast<std::size_t>(at) * c.max_sel : nullptr;
+            s2.pos_base = pos_base + at;
+            s2.batch = few;
+            s2.out_bf16 = part.get();
+            attn::mla::dual_branch_prefill(s2, ctx.stream.get());
+            ctx.sync();
+            const auto g4 = part.download();
+            same = std::equal(g4.begin(), g4.end(), got.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(at) * per)) ? 1 : 0;
+        }
+        const double rel = std::sqrt(err / all);
+        std::printf("  %d tokens at %d, %d heads, list %d (%d), paged %d, sink %d, split %d: error %.2e, same bits in another batch: %d\n", c.batch, c.pos, c.heads, c.list, c.max_sel, c.paged, c.sink, c.split, rel, same);
+        SEPPIA_TEST_CHECK(rel < 4e-3);
+        SEPPIA_TEST_CHECK(same == 1);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1142,11 +1434,15 @@ int main(int argc, char** argv) {
     if (skip_without_gpu()) return 0;
     GpuContext ctx;
     VramScope vram;
+    test_prefill_against_exact(ctx, !fast);
     test_pack_oracles(ctx);
     test_interleaved_rope_and_indexer_pitfall(ctx);
     test_dual_branch_and_grouped_proj(ctx, fast);
     test_sparse_indexer_edges_and_graphs(ctx, fast);
     test_dual_branch_prefill_parity_and_scored_compress(ctx, fast);
+    test_window_ring_holds_a_prompt_piece(ctx);
+    test_rotation_step_equals_a_list(ctx);
+    test_stored_rows_equal_a_full_pass(ctx);
     test_nonfinite_inputs_and_scales(ctx);
     test_mla_wave_r6a_graph_and_splitk(ctx, fast);
     vram.check_clean("kernels_mla_dual_branch");

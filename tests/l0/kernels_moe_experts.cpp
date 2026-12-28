@@ -1004,6 +1004,39 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
     return ok;
 }
 
+// moe::up when tokens name the same expert several times: it must end, and every slot gets what a lone slot gets.
+bool test_qwen4_up_repeated_experts(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13, weights::GateUpLayout layout) {
+    constexpr moe::Shape k_sh = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
+    constexpr int k_m = 8;
+    weights::Expert ex{};
+    ex.w13 = w13.codes->get(); ex.w13_format = w13.fmt; ex.gate_up = layout;
+    DeviceArray<uint16_t> dx(to_bf16(randn_bf16(rng, sz(k_m, k_sh.hidden), 1.0))), dout(sz(k_m, k_sh.top_k, k_sh.inter));
+    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto run = [&](int distinct) {
+        std::vector<int32_t> idx(sz(k_m, k_sh.top_k));
+        for (std::size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<int32_t>(i % sz(k_sh.top_k)) % distinct;
+        DeviceArray<int32_t> didx(idx);
+        moe::up(dx.get(), k_m, didx.get(), ex, dout.get(), pol, ctx.stream.get(), k_sh);
+        ctx.sync();
+        return dout.download();
+    };
+    const auto want = run(k_sh.top_k);
+    bool ok = true;
+    for (int distinct : {1, 3}) {
+        const auto got = run(distinct);
+        std::size_t wrong = 0;
+        for (int t = 0; t < k_m; ++t) for (int k = 0; k < k_sh.top_k; ++k) {
+            const std::size_t at = sz(t * k_sh.top_k + k, k_sh.inter), from = sz(t * k_sh.top_k + k % distinct, k_sh.inter);
+            for (int i = 0; i < k_sh.inter; ++i) wrong += got[at + sz(i)] != want[from + sz(i)];
+        }
+        const auto fn = weights::name_of(w13.fmt);
+        std::printf("%s qwen4 moe::up %.*s, %d different experts in %d slots: %zu values differ\n", wrong == 0 ? "PASS" : "FAIL",
+                    static_cast<int>(fn.size()), fn.data(), distinct, k_m * k_sh.top_k, wrong);
+        ok &= wrong == 0;
+    }
+    return ok;
+}
+
 bool test_qwen4_cached_kquant(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                               const ExpertMatrix& w2, weights::GateUpLayout layout) {
     constexpr moe::Shape k_sh = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
@@ -1967,8 +2000,16 @@ bool test_arbitrary_decode(const GpuContext& ctx, Rng& rng, const moe::Shape& sh
                   sh.experts, sh.top_k, static_cast<int>(fn2.size()), fn2.data(), m);
     const bool exact_up = (w13.fmt == weights::ExpertFormat::nvfp4);
     const bool exact_dn = (w2.fmt == weights::ExpertFormat::nvfp4);
-    bool ok = OracleCheck{lbl_up, 2e-2, 5e-2, 1.0}(got_act, moe_up_ref(x, idx, w13, split, m, sh, true, exact_up)) &&
-              OracleCheck{lbl_dn, 2e-2, 5e-2, 1.0}(got_out, moe_down_ref(got_act, idx, wts, w2, m, sh, exact_dn));
+    // The V100 rounds the inputs of these two to 8 bit, as for Qwen4. With one token that is one draw of the rounding errors: 0.9 to 1.55 %
+    // over the seeds, so the 2 % of the other formats there.
+    const bool rounds_x = ctx.facts.cc_major == 7 && split &&
+                          (w13.fmt == weights::ExpertFormat::q4_k || w13.fmt == weights::ExpertFormat::q5_k);
+    bool ok = rounds_x ? check_rel_l2(lbl_up, got_act, moe_up_ref(x, idx, w13, split, m, sh, false, exact_up), m == 1 ? 0.02 : 0.015)
+                       : OracleCheck{lbl_up, 2e-2, 5e-2, 1.0}(got_act, moe_up_ref(x, idx, w13, split, m, sh, true, exact_up));
+    // Its Q5_1 kernel rounds only the end result, the reference each expert's: they differ where large terms cancel.
+    const auto ref_dn = moe_down_ref(got_act, idx, wts, w2, m, sh, exact_dn);
+    ok &= ctx.facts.cc_major == 7 && w2.fmt == weights::ExpertFormat::q5_1 ? check_rel_l2(lbl_dn, got_out, ref_dn, 0.004)
+                                                                          : OracleCheck{lbl_dn, 2e-2, 5e-2, 1.0}(got_out, ref_dn);
     if (test_conv && m == 4) {
         const auto cw = randn(rng, sz(sh.hidden, 4), 0.25), cst = randn(rng, sz(3, sh.hidden), 0.5);
         DeviceArray<float> dcw(cw), dcst(cst), dhist(sz(m, sh.hidden)), dout_c(sz(m, sh.hidden));
@@ -2029,6 +2070,71 @@ bool test_arbitrary_prefill(const GpuContext& ctx, Rng& rng, const moe::Shape& s
     if (moe::wgemm_int8_supported(w13.fmt, layout, true, pol, sh) &&
         moe::wgemm_int8_supported(w2.fmt, weights::GateUpLayout::interleaved, false, pol, sh)) {
         run_8bit(int8_t{}, "int8", 0.035, moe::quantize_int8, moe::wgemm_gate_up_int8, moe::wgemm_down_int8);
+    }
+    return ok;
+}
+
+// Qwen3.8 Flash Next: 2560 x 640, 10 experts per token, some of them not on the card (slot < 0). The outputs of such slots stay as
+// they are, and a token gets the same bits in any batch.
+bool test_flash_next_decode(const GpuContext& ctx, weights::ExpertFormat f13, weights::ExpertFormat f2) {
+    Rng rng(20261227ULL + static_cast<uint64_t>(f13) + 100 * static_cast<uint64_t>(f2));
+    const moe::Shape sh{2560, 640, 512, 10, false};
+    constexpr int k_m = 8;
+    const ExpertMatrix w13 = make_expert_matrix(rng, 2 * sh.inter, sh.hidden, f13, 0.03),
+                       w2 = make_expert_matrix(rng, sh.hidden, sh.inter, f2, 0.03);
+    bool ok = true;
+    for (int m : {1, 4, 8}) ok &= test_arbitrary_decode(ctx, rng, sh, w13, w2, weights::GateUpLayout::split, m);
+    if (ctx.facts.cc_major != 7) return ok;
+
+    const auto x = randn_bf16(rng, sz(k_m, sh.hidden), 0.5);
+    auto idx = make_routing(rng, k_m, sh.top_k, std::min(k_e_alloc, sh.experts));
+    for (std::size_t i = 0; i < idx.size(); ++i) {
+        const auto t = i / static_cast<std::size_t>(sh.top_k);
+        if (t == 2 || (t != 5 && rng.next() % 3 == 0)) idx[i] = -1;  // token 2 has none, token 5 all
+    }
+    const std::vector<float> wts = rand_uniform_vec(rng, sz(k_m, sh.top_k), 0.05, 0.2);
+    const weights::Expert ex = make_expert_desc(w13, w2, weights::GateUpLayout::split);
+    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    DeviceArray<uint16_t> dx(to_bf16(x));
+    DeviceArray<int32_t> didx(idx);
+    DeviceArray<float> dwts(wts);
+    const std::vector<uint16_t> mark(sz(k_m, sh.top_k, sh.inter), 0x7FC1u);
+    std::vector<uint16_t> act_all;
+    std::vector<float> out_all;
+    for (int m : {8, 1, 3}) {
+        DeviceArray<uint16_t> dact(mark);
+        DeviceArray<float> dout(sz(k_m, sh.hidden));
+        for (int t = 0; t < k_m; t += m) {
+            const int n = std::min(m, k_m - t);
+            uint16_t* const act = dact.get() + sz(t, sh.top_k, sh.inter);
+            moe::up(dx.get() + sz(t, sh.hidden), n, didx.get() + sz(t, sh.top_k), ex, act, pol, ctx.stream.get(), sh);
+            moe::down(act, n, didx.get() + sz(t, sh.top_k), dwts.get() + sz(t, sh.top_k), ex, nullptr, nullptr,
+                      dout.get() + sz(t, sh.hidden), nullptr, moe::Workspace{}, pol, ctx.stream.get(), sh);
+        }
+        ctx.sync();
+        const auto act = dact.download();
+        const auto out = dout.download();
+        if (m == k_m) {
+            act_all = act;
+            out_all = out;
+            int touched = 0, left = 0;
+            for (std::size_t i = 0; i < act.size(); ++i) {
+                const bool on = idx[i / static_cast<std::size_t>(sh.inter)] >= 0;
+                touched += !on && act[i] != 0x7FC1u;
+                left += on && act[i] == 0x7FC1u;
+            }
+            int not_zero = 0;
+            for (int c = 0; c < sh.hidden; ++c) not_zero += out[sz(2, sh.hidden) + sz(c)] != 0.0f;
+            std::printf("%s flash next missing slots: %d outputs touched, %d never written, %d of an empty token not 0\n",
+                        touched + left + not_zero == 0 ? "PASS" : "FAIL", touched, left, not_zero);
+            ok &= touched + left + not_zero == 0;
+            continue;
+        }
+        int mm = 0;
+        for (std::size_t i = 0; i < act.size(); ++i) mm += act[i] != act_all[i];
+        for (std::size_t i = 0; i < out.size(); ++i) mm += out[i] != out_all[i];
+        std::printf("%s flash next M=%d has the bits of M=%d: mismatches=%d\n", mm == 0 ? "PASS" : "FAIL", m, k_m, mm);
+        ok &= mm == 0;
     }
     return ok;
 }
@@ -3549,15 +3655,22 @@ bool test_wave2a_moe_suite(const GpuContext& ctx, Rng& rng, bool fast) {
             bool softcap;
             bool s8tc;
             bool subnormal;
+            float limit = 0.0f;
+            bool q5_1_down = false;  // the V100's kernel only
         };
-        const std::vector<Q8Case> cases =
+        std::vector<Q8Case> cases =
             fast ? std::vector<Q8Case>{
                        {F::q8_0, G::interleaved, 384, 128, 17, false, false, true},
                        {F::iq4_nl, G::split, 384, 128, 33, true, false, false},
                        {F::q6_k, G::split, 768, 256, 64, false, false, false},
+                       {F::q5_k, G::split, 768, 256, 65, false, false, true},
+                       {F::q4_k, G::split, 768, 256, 137, false, true, false},
                        {F::q3_k, G::interleaved, 768, 256, 33, true, false, false},
                        {F::q3_k, G::split, 512, 256, 64, false, true, false},
                        {F::q3_k, G::interleaved, 512, 256, 64, true, true, false},
+                       {F::q4_k, G::split, 512, 768, 600, false, true, false, 3.5f},
+                       {F::q5_k, G::split, 512, 768, 600, false, false, false},
+                       {F::q6_k, G::interleaved, 512, 768, 600, false, false, false, 3.5f},
                    }
                  : std::vector<Q8Case>{
                        {F::q8_0, G::interleaved, 384, 128, 1, false, false, true},
@@ -3566,17 +3679,33 @@ bool test_wave2a_moe_suite(const GpuContext& ctx, Rng& rng, bool fast) {
                        {F::iq4_nl, G::split, 256, 128, 137, true, false, false},
                        {F::q6_k, G::interleaved, 768, 256, 32, false, false, true},
                        {F::q6_k, G::split, 2048, 512, 513, true, false, false},
+                       {F::q5_k, G::split, 2048, 512, 513, false, false, false},
+                       {F::q5_k, G::interleaved, 768, 256, 9, true, false, true},
+                       {F::q4_k, G::split, 2048, 512, 513, false, true, false},
+                       {F::q4_k, G::interleaved, 512, 256, 1, false, true, false},
+                       {F::q4_k, G::split, 768, 256, 137, false, false, false},
                        {F::q3_k, G::interleaved, 768, 256, 33, false, false, false},
                        {F::q3_k, G::split, 2048, 512, 64, true, false, false},
                        {F::q3_k, G::split, 512, 256, 64, false, true, false},
                        {F::q3_k, G::interleaved, 512, 256, 64, true, true, false},
+                       {F::q4_k, G::split, 512, 768, 600, false, true, false, 3.5f},
+                       {F::q5_k, G::split, 512, 768, 600, false, false, false},
+                       {F::q6_k, G::interleaved, 512, 768, 600, false, false, false, 3.5f},
                    };
+        if (ctx.facts.cc_major == 7) {
+            for (const auto& [h, i, t] : {std::array{512, 256, 17}, std::array{768, 384, 137}, std::array{512, 512, 600}, std::array{2560, 640, 200}}) {
+                cases.push_back({F::q4_k, G::split, h, i, t, false, false, false, 0.0f, true});
+            }
+        }
         for (const Q8Case& tc : cases) {
-            const moe::Shape sh{tc.hidden, tc.inter, k_e_alloc, 4, tc.softcap};
+            const F down_fmt = tc.q5_1_down ? F::q5_1 : tc.fmt;
+            moe::Shape sh{tc.hidden, tc.inter, k_e_alloc, 4, tc.softcap};
+            sh.swiglu_limit = tc.limit;
             SEPPIA_TEST_CHECK(moe::wgemm_q8_supported(tc.fmt, tc.layout, true, pol, sh));
-            SEPPIA_TEST_CHECK(moe::wgemm_q8_supported(tc.fmt, G::interleaved, false, pol, sh));
+            SEPPIA_TEST_CHECK(tc.q5_1_down ? moe::wgemm_kq_sm70_supported(down_fmt, G::interleaved, false, pol, sh)
+                                           : moe::wgemm_q8_supported(down_fmt, G::interleaved, false, pol, sh));
             const ExpertMatrix w13 = make_expert_matrix(rng, 2 * sh.inter, sh.hidden, tc.fmt, 0.03);
-            const ExpertMatrix w2 = make_expert_matrix(rng, sh.hidden, sh.inter, tc.fmt, 0.03);
+            const ExpertMatrix w2 = make_expert_matrix(rng, sh.hidden, sh.inter, down_fmt, 0.03);
             DeviceArray<uint8_t> w13_p, w2_p;
             weights::Expert ex = make_expert_desc(w13, w2, tc.layout);
             if (tc.s8tc) {
@@ -3602,63 +3731,84 @@ bool test_wave2a_moe_suite(const GpuContext& ctx, Rng& rng, bool fast) {
             DeviceArray<int8_t> d_xi(sz(tc.tokens, sh.hidden)), d_ai(sz(pairs, sh.inter));
             DeviceArray<float> d_xds(sz(tc.tokens, sh.hidden / 32) * 2),
                 d_ads(sz(pairs, sh.inter / 32) * 2);
-            moe::quantize_q8(pf.d_x.get(), tc.tokens, sh.hidden, d_xi.get(), d_xds.get(), stream);
-            moe::wgemm_gate_up_q8(ex, d_xi.get(), d_xds.get(), tc.tokens, pf.work, pf.d_act.get(),
-                                  pol, stream);
-            moe::quantize_q8(pf.d_act.get(), pairs, sh.inter, d_ai.get(), d_ads.get(), stream);
-            moe::wgemm_down_q8(ex, d_ai.get(), d_ads.get(), tc.tokens, pf.work, pf.d_down.get(),
-                               pol, stream);
-            ctx.sync();
+            const bool sm70_ok = moe::wgemm_kq_sm70_supported(tc.fmt, tc.layout, true, pol, sh);
+            DeviceArray<uint16_t> d_xf(sz(tc.tokens, sh.hidden)), d_af(sz(pairs, sh.inter));
+            for (const bool sm70 : {false, true}) {
+                if ((sm70 && !sm70_ok) || (!sm70 && tc.q5_1_down)) continue;
+                pf.d_act.poison_nan(stream);
+                pf.d_down.poison_nan(stream);
+                if (sm70) {
+                    moe::quantize_f16(pf.d_x.get(), tc.tokens, sh.hidden, d_xf.get(), d_xds.get(), stream);
+                    moe::wgemm_gate_up_kq_sm70(ex, d_xf.get(), d_xds.get(), tc.tokens, pf.work, pf.d_act.get(), pol,
+                                               stream);
+                    moe::quantize_f16(pf.d_act.get(), pairs, sh.inter, d_af.get(), d_ads.get(), stream);
+                    moe::wgemm_down_kq_sm70(ex, d_af.get(), d_ads.get(), tc.tokens, pf.work, pf.d_down.get(), pol,
+                                            stream);
+                } else {
+                    moe::quantize_q8(pf.d_x.get(), tc.tokens, sh.hidden, d_xi.get(), d_xds.get(), stream);
+                    moe::wgemm_gate_up_q8(ex, d_xi.get(), d_xds.get(), tc.tokens, pf.work, pf.d_act.get(),
+                                          pol, stream);
+                    moe::quantize_q8(pf.d_act.get(), pairs, sh.inter, d_ai.get(), d_ads.get(), stream);
+                    moe::wgemm_down_q8(ex, d_ai.get(), d_ads.get(), tc.tokens, pf.work, pf.d_down.get(),
+                                       pol, stream);
+                }
+                ctx.sync();
 
-            const auto idx = pf.d_idx.download(), pos = pf.pos_of();
-            const auto act_g = bf16_download(pf.d_act), down_g = bf16_download(pf.d_down);
-            const bool split = (tc.layout == G::split);
-            std::vector<double> act_ref, dn_ref;
-            std::vector<float> act_got, dn_got;
-            for (int t = 0; t < tc.tokens; t += std::max(1, tc.tokens / 8)) {
-                for (int k = 0; k < sh.top_k; ++k) {
-                    const int dst = t * sh.top_k + k, pp = pos[sz(dst)], e = idx[sz(dst)];
-                    std::vector<double> act_row(sz(sh.inter));
-                    for (int i = 0; i < sh.inter; ++i) {
-                        const int gr = split ? i : (2 * i);
-                        const int ur = split ? (sh.inter + i) : (2 * i + 1);
-                        const float* grow = &w13.decoded[sz(e * 2 * sh.inter + gr, sh.hidden)];
-                        const float* urow = &w13.decoded[sz(e * 2 * sh.inter + ur, sh.hidden)];
-                        double g = 0.0, u = 0.0;
-                        for (int h = 0; h < sh.hidden; ++h) {
-                            const double xv = pf.x[sz(t, sh.hidden) + sz(h)];
-                            g += static_cast<double>(grow[h]) * xv;
-                            u += static_cast<double>(urow[h]) * xv;
-                        }
-                        if (tc.softcap) {
-                            act_row[sz(i)] =
-                                (std::tanh(g * 0.25) * 4.0 * sigmoid_f64(g)) *
-                                (std::tanh(u * 0.04) * 25.0);
-                        } else {
-                            act_row[sz(i)] = silu_f64(g) * u;
-                        }
-                        act_ref.push_back(act_row[sz(i)]);
-                        act_got.push_back(act_g[sz(pp, sh.inter) + sz(i)]);
-                    }
-                    for (int c = 0; c < sh.hidden; c += 16) {
-                        const float* drow = &w2.decoded[sz(e * sh.hidden + c, sh.inter)];
-                        double y = 0.0;
+                const auto idx = pf.d_idx.download(), pos = pf.pos_of();
+                const auto act_g = bf16_download(pf.d_act), down_g = bf16_download(pf.d_down);
+                const bool split = (tc.layout == G::split);
+                std::vector<double> act_ref, dn_ref;
+                std::vector<float> act_got, dn_got;
+                for (int t = 0; t < tc.tokens; t += std::max(1, tc.tokens / 24)) {
+                    for (int k = 0; k < sh.top_k; ++k) {
+                        const int dst = t * sh.top_k + k, pp = pos[sz(dst)], e = idx[sz(dst)];
+                        std::vector<double> act_row(sz(sh.inter));
                         for (int i = 0; i < sh.inter; ++i) {
-                            y += static_cast<double>(drow[i]) * act_row[sz(i)];
+                            const int gr = split ? i : (2 * i);
+                            const int ur = split ? (sh.inter + i) : (2 * i + 1);
+                            const float* grow = &w13.decoded[sz(e * 2 * sh.inter + gr, sh.hidden)];
+                            const float* urow = &w13.decoded[sz(e * 2 * sh.inter + ur, sh.hidden)];
+                            double g = 0.0, u = 0.0;
+                            for (int h = 0; h < sh.hidden; ++h) {
+                                const double xv = pf.x[sz(t, sh.hidden) + sz(h)];
+                                g += static_cast<double>(grow[h]) * xv;
+                                u += static_cast<double>(urow[h]) * xv;
+                            }
+                            if (tc.softcap) {
+                                act_row[sz(i)] =
+                                    (std::tanh(g * 0.25) * 4.0 * sigmoid_f64(g)) *
+                                    (std::tanh(u * 0.04) * 25.0);
+                            } else {
+                                if (tc.limit > 0.0f) {
+                                    g = std::min(g, double(tc.limit));
+                                    u = std::clamp(u, -double(tc.limit), double(tc.limit));
+                                }
+                                act_row[sz(i)] = silu_f64(g) * u;
+                            }
+                            act_ref.push_back(act_row[sz(i)]);
+                            act_got.push_back(act_g[sz(pp, sh.inter) + sz(i)]);
                         }
-                        dn_ref.push_back(y);
-                        dn_got.push_back(down_g[sz(dst, sh.hidden) + sz(c)]);
+                        for (int c = 0; c < sh.hidden; ++c) {
+                            const float* drow = &w2.decoded[sz(e * sh.hidden + c, sh.inter)];
+                            double y = 0.0;
+                            for (int i = 0; i < sh.inter; ++i) {
+                                y += static_cast<double>(drow[i]) * act_row[sz(i)];
+                            }
+                            dn_ref.push_back(y);
+                            dn_got.push_back(down_g[sz(dst, sh.hidden) + sz(c)]);
+                        }
                     }
                 }
+                const double l2_a = rel_l2(act_got, act_ref), l2_d = rel_l2(dn_got, dn_ref);
+                const double bar = (tc.fmt == F::q8_0) ? 0.015 : 0.025;
+                const bool pass = std::isfinite(l2_a) && std::isfinite(l2_d) && l2_a < bar && l2_d < bar;
+                if (!pass) {
+                    std::fprintf(stderr, "FAIL wave2a wgemm_q8 sm70=%d fmt=%d s8tc=%d T=%d up=%.5f dn=%.5f\n",
+                                 int(sm70), int(tc.fmt), int(tc.s8tc), tc.tokens, l2_a, l2_d);
+                }
+                if (tc.q5_1_down) std::printf("%s q5_1 down sm70 [%d,%d] T=%d up=%.5f dn=%.5f\n", pass ? "PASS" : "FAIL", tc.hidden, tc.inter, tc.tokens, l2_a, l2_d);
+                ok &= pass;
             }
-            const double l2_a = rel_l2(act_got, act_ref), l2_d = rel_l2(dn_got, dn_ref);
-            const double bar = (tc.fmt == F::q8_0) ? 0.015 : 0.025;
-            const bool pass = std::isfinite(l2_a) && std::isfinite(l2_d) && l2_a < bar && l2_d < bar;
-            if (!pass) {
-                std::fprintf(stderr, "FAIL wave2a wgemm_q8 fmt=%d s8tc=%d T=%d up=%.5f dn=%.5f\n",
-                             int(tc.fmt), int(tc.s8tc), tc.tokens, l2_a, l2_d);
-            }
-            ok &= pass;
         }
     }
 
@@ -4284,6 +4434,14 @@ int main(int argc, char** argv) {
                 ok &= test_qwen4_decode_up_down(ctx, kq_rng, q5_13, q6_2, G::split, m);
                 ok &= test_qwen4_decode_up_down(ctx, kq_rng, q6_13, q5_2, G::interleaved, m);
             }
+            {
+                Rng rep_rng(20261225);
+                ok &= test_qwen4_up_repeated_experts(ctx, rep_rng, q5_13, G::split);
+                ok &= test_qwen4_up_repeated_experts(ctx, rep_rng, q4_q413, G::interleaved);
+            }
+            ok &= test_flash_next_decode(ctx, F::q4_k, F::q5_1);
+            ok &= test_flash_next_decode(ctx, F::q5_k, F::q5_1);
+            ok &= test_flash_next_decode(ctx, F::q8_0, F::q8_0);  // the layers in Q8_0 and the MTP head; gate and up in the general kernel
             ok &= test_qwen4_cached_kquant(ctx, kq_rng, q5_13, q6_2, G::split);
             ok &= test_qwen4_cached_kquant(ctx, kq_rng, q6_13, q5_2, G::interleaved);
             {

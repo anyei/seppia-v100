@@ -50,6 +50,7 @@ struct PoolLimits {
     int target_active_slots = 1;
     int checkpoint_slots = 0;
     int target_checkpoint_slots = 0;
+    int protected_checkpoint_slots = 1;  // of the target, with spilled experts: these come before the expert cache, the others take what is left
     int max_spec_verify_rows = 0;
     int max_neural_slots = 0;
     int max_suffix_slots = 0;

@@ -2,6 +2,7 @@
 
 #include "core/convert.h"
 #include "kernels/dense/dense.h"
+#include "kernels/dense/q8_gemm_sm70.h"
 #include "nn/ctx.h"
 #include "nn/linear.h"
 
@@ -234,11 +235,13 @@ bool test_nn_linear_multi_chunk_tail_and_sibling(const GpuContext& ctx, Rng& rng
         const nn::Tensor<__nv_bfloat16> ty0{nullptr, m, n0};
         const nn::Tensor<__nv_bfloat16> ty1{nullptr, m, n1};
         const nn::QuantAct mqa = nn::prepare_quant_act(mc, tx, {&w0, &w1}, f86, ctx.paths);
-        SEPPIA_TEST_EQ(mqa.kind, nn::QuantActKind::q8_tc);
+        // The V100's own kernel takes the input as it is: nothing to share.
+        const bool shares = !kernels::dense::q8_gemm_sm70_supported(w0, f86);
+        SEPPIA_TEST_EQ(mqa.kind, shares ? nn::QuantActKind::q8_tc : nn::QuantActKind::none);
         const std::size_t peak_after_prep = mc.peak_bytes;
         l0.forward(mc, tx, ty0, &mqa);
         l1.forward(mc, tx, ty1, &mqa);
-        SEPPIA_TEST_EQ(mc.peak_bytes, peak_after_prep);
+        if (shares) SEPPIA_TEST_EQ(mc.peak_bytes, peak_after_prep);
 
         DeviceArray<uint8_t> scratch(mc.total_bytes());
         nn::Ctx run = nn::Ctx::over(scratch.get(), scratch.bytes(), ctx.stream.get());

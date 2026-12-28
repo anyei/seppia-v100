@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/stream.h"
 #include "core/memory.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/engram_host.h"
@@ -65,11 +66,15 @@ class EngramStageBuffer {
     bool is_pinned() const noexcept { return static_cast<bool>(pinned_); }
 
     void upload_async(std::size_t bytes, Stream stream);
+    // The card may still read the host side after upload_async: call this before filling it again.
+    void wait_uploaded();
 
   private:
     cuda::PinnedHost pinned_;
     std::vector<std::byte> pageable_;
     cuda::DeviceBuffer dev_;
+    cuda::Event uploaded_;
+    bool is_uploading_ = false;
     std::size_t cap_bytes_ = 0;
     bool noted_unpinned_ = false;
 };
@@ -83,7 +88,9 @@ void execute_engram_layer(const EngramHostTable& host_table, const EngramGpuWeig
 
 void execute_engram_layer_bf16(const EngramHostTable& host_table, const EngramGpuWeights& weights,
                                EngramStageBuffer& stage, std::span<const int32_t> tokens,
-                               std::span<const int32_t> prev_tokens, const uint8_t* image_mask_dev,
+                               std::span<const int32_t> prev_tokens,
+                               EngramReader* reader,  // null: the rows are read here
+                               int layer, int prompt_offset, const uint8_t* image_mask_dev,
                                void* x_bf16, void* embed_bf16_ws, void* kv_proj_bf16_ws,
                                void* blas_ws, std::size_t blas_ws_bytes, const gpu::Facts& facts,
                                const gpu::Paths& paths, Stream stream);

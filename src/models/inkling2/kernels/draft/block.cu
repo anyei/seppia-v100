@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "kernels/blas/blas.h"
 #include "models/inkling2/kernels/draft/device.cuh"
+#include "kernels/common/sm70.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -400,7 +401,11 @@ __global__ void clear_tok_rows_kernel(const int32_t* __restrict__ ids, int count
 __device__ __forceinline__ uint32_t i4_strided_pair_to_bf16x2(uint32_t word, int shift) {
     const uint32_t u = lop3_and_or(word >> shift, 0x000F000Fu, 0x43004300u);
     uint32_t r;
+#if SEPPIA_SM70_SHIMS
+    r = kernels::sm70::fma_bf16x2(u, 0x3F803F80u, 0xC308C308u);
+#else
     asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(u), "r"(0x3F803F80u), "r"(0xC308C308u));
+#endif
     return r;
 }
 

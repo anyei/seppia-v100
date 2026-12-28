@@ -1,3 +1,5 @@
+#include "kernels/dense/bf16_gemv_sm70.h"
+#include "kernels/dense/s8tc_sm70.h"
 #include "kernels/dense/gemv_common.cuh"
 
 #include <cuda_bf16.h>
@@ -641,7 +643,7 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
         const bool use_l2 =
             (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
-        if (m > 16 && epi.kind != DenseEpilogueKind::none && out_bf16 != nullptr) {
+        if (m > 16 && epi.kind != DenseEpilogueKind::none && out_bf16 != nullptr && !detail::s8tc_sm70_takes(w, m)) {
             detail::s8tc_tiled_gemm_q8(w, m, q8.qs, q8.ds, out_bf16, facts, use_pdl, use_l2,
                                        stream, epi);
             return;
@@ -668,6 +670,7 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
                                          use_l2, stream, epi);
         return;
     }
+    if (detail::bf16_gemv_sm70(x_bf16, m, w, out_f32, out_bf16, stream, epi)) return;
     const bool specialized_k = is_specialized_native_k(k);
     if (!specialized_k && m >= 1 && m <= k_max_decode_m &&
         w.layout == weights::DenseLayout::row_major && k >= 256 && (k & 255) == 0) {
@@ -840,6 +843,7 @@ void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w
                      supports_native_wide_gemv(w, std::max(m, k_max_decode_m + 1)),
                  "dense::gemv_bf16_wide: invalid arguments");
     validate_weight(w, cols, false);
+    if (detail::bf16_gemv_sm70(x_bf16, m, w, nullptr, static_cast<uint16_t*>(out_bf16), stream)) return;
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     dispatch_native_mma_wide<NativeMmaOp::gemv>(w, x_bf16, m, static_cast<uint16_t*>(out_bf16),
@@ -881,8 +885,10 @@ void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dens
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
+        // The partial sums belong to the device, not to the caller's activations.
+        const Q8ScratchDev split = q8_scratch_for_current_device(stream);
         detail::s8tc_gemv_q8(w, m, dev.qs, dev.ds, out_bf16, nullptr, facts.sms, use_pdl, use_l2,
-                             stream, nullptr, nullptr);
+                             stream, split.split_partial, split.split_done);
         return;
     }
     detail::launch_dp4a_gemv_prepared(w, m, dev, x_bf16, static_cast<uint16_t*>(out_bf16),

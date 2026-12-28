@@ -440,7 +440,8 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
             nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), k_max_step_rows,
             std::max(moe_prefill_cap, k_max_step_rows), mshape);
         st.moe_scratch_bytes = std::max<std::size_t>(moe_ws.scratch_bytes, 4096);
-        st.moe_counter_bytes = std::max<std::size_t>(moe_ws.counter_bytes, 256);
+        // A V100 counts per token and 256 rows of the experts (down_mxfp4_col_sm70).
+        st.moe_counter_bytes = std::max<std::size_t>(moe_ws.counter_bytes, 512);
         const auto rws = kernels::dense::workspace_bytes(
             cfg_.facts, cfg_.profile.precision.paths,
             std::max(k_max_decode_m, kernels::dense::k_max_batch_decode_m), model_.experts);
@@ -713,6 +714,11 @@ model::ElasticVmmResult run_nemochonk_elastic_kv(State& st, Weights& weights,
         if (page_b.pool > 0) {
             planes.push_back({&st.idx_pool_heaps[fi], st.idx_k_pool[fi], page_b.pool, chunk});
         }
+    }
+    // The last step may have left its window for the CPU experts open: no resize while it is.
+    if (weights.spill_moe != nullptr && st.pending_spill_settle_rows > 0) {
+        weights.spill_moe->settle_accepted(st.pending_spill_settle_rows);
+        st.pending_spill_settle_rows = 0;
     }
     const model::ElasticVmmContext ctx{
         .kv_planes = planes,

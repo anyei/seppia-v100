@@ -356,7 +356,7 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
                 __syncwarp();
 
                 auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
-                    if (gid == 0) {
+                    if (gid == 0 || SEPPIA_SM70_SHIMS) {
                         const std::size_t off = static_cast<std::size_t>(blk - blk_begin) * 8u;
                         b0 = w_qs[off + gth];
                         b1 = w_qs[off + 4 + gth];
@@ -419,7 +419,7 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
         __syncwarp();
 
         auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
-            if (gid == 0) {
+            if (gid == 0 || SEPPIA_SM70_SHIMS) {
                 const std::size_t off = static_cast<std::size_t>(blk) * 8u;
                 b0 = w_qs[off + gth];
                 b1 = w_qs[off + 4 + gth];

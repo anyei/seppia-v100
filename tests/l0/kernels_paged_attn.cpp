@@ -120,9 +120,8 @@ GqaPageStrides gqa_page_strides(kv::Format fmt, int kv_heads, int head_dim) {
     return {k_b, v_b, std::max<std::size_t>(aux_b, 16u)};
 }
 
+template <int k_q_heads = 16, int k_kv_heads = 2>
 bool test_gqa_paged_decode_and_prefill(GpuContext& ctx, Rng& rng, kv::Format fmt) {
-    constexpr int k_q_heads = 16;
-    constexpr int k_kv_heads = 2;
     constexpr int k_d = 256;
     constexpr int k_slots = 4;
     constexpr int k_max_pages_per_slot = 8;
@@ -3436,6 +3435,9 @@ int main(int argc, char** argv) {
                                            kv::Format::seal3, kv::Format::seal2};
         for (kv::Format fmt : qwen4_formats) {
             ok &= test_gqa_paged_decode_and_prefill(ctx, rng, fmt);
+        }
+        for (kv::Format fmt : {kv::Format::bf16, kv::Format::int8}) {  // Qwen3.8-27B
+            ok &= test_gqa_paged_decode_and_prefill<24, 4>(ctx, rng, fmt);
         }
         if (!fast) {
             for (kv::Format fmt :

@@ -1992,6 +1992,21 @@ void test_zdr_kv_disk_conflict_rejected() {
 
 void test_v26_all_env_vars_models_config_and_peer_gpus() {
     const gpu::Facts f4090 = make_4090_facts();
+    {   // The 1-bit output head: by default only where the card has the instruction; a setting wins on every card.
+        gpu::Facts v100 = f4090;
+        v100.cc_major = 7;
+        v100.cc_minor = 0;
+        const auto head = [](const gpu::Facts& facts, const char* setting) {
+            test::ScopedEnv env("SEPPIA_PRUNED_UNEMBED", setting);
+            Options opt = options_from_env();
+            opt.model_path = "model.gguf";
+            return resolve_options(opt, facts).options.use_pruned_unembed.value();
+        };
+        SEPPIA_TEST_CHECK(head(f4090, ""));
+        SEPPIA_TEST_CHECK(!head(v100, ""));
+        SEPPIA_TEST_CHECK(head(v100, "1"));
+        SEPPIA_TEST_CHECK(!head(f4090, "0"));
+    }
     {
         test::ScopedEnv e1("SEPPIA_PRUNED_UNEMBED", "0");
         test::ScopedEnv e2("SEPPIA_L2_HINTS", "off");
@@ -2009,7 +2024,7 @@ void test_v26_all_env_vars_models_config_and_peer_gpus() {
         test::ScopedEnv e14("SEPPIA_MODEL", "/tmp/primary_model.gguf");
 
         const Options env_opt = options_from_env();
-        SEPPIA_TEST_CHECK(!env_opt.use_pruned_unembed);
+        SEPPIA_TEST_CHECK(env_opt.use_pruned_unembed == std::optional<bool>(false));
         SEPPIA_TEST_EQ(env_opt.overrides.paths.l2_hints, gpu::L2HintMode::off);
         SEPPIA_TEST_EQ(env_opt.overrides.paths.pdl, gpu::PdlMode::off);
         SEPPIA_TEST_EQ(env_opt.overrides.paths.moe_mma, gpu::MoeMmaPath::bf16_dequant);

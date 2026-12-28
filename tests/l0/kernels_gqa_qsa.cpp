@@ -2035,44 +2035,49 @@ void test_gqa_prefill_sparse_i8tc_vs_fp64_oracle(const GpuContext& gpu, bool fas
                 attn::gqa_aux_bytes(kv::Format::int8, attn::k_kv_page_tokens, k_hkv, k_d));
         }
 
-        sp.out = d_out_i8.get();
-        sp.cc = 86;
-        attn::gqa_prefill(sp, gpu.stream.get());
-
         sp.out = d_out_u8.get();
-        sp.cc = 75;
+        sp.cc = 60;  // below the i8tc floor: forces the u8 reference path
         attn::gqa_prefill(sp, gpu.stream.get());
         gpu.sync();
-
-        const auto got_i8 = bf16_download(d_out_i8);
         const auto got_u8 = bf16_download(d_out_u8);
-        const std::vector<double> u8_d(got_u8.begin(), got_u8.end());
-        const double rel_vs_u8 = rel_l2(got_i8, u8_d);
-        const double cos_vs_u8 = cosine(got_i8, u8_d);
-        const double u8_tol = tc.outliers ? 3.5e-2 : 1.0e-2;
-        if (!(std::isfinite(rel_vs_u8) && rel_vs_u8 < u8_tol && cos_vs_u8 > 0.9995)) {
-            std::fprintf(stderr,
-                         "FAIL gqa_i8tc vs u8 kv=%d T=%d tb=%d paged=%d gate=%d out=%d sub=%d "
-                         "rel_u8=%.6g cos_u8=%.6f got=(%.4f,%.4f,%.4f,%.4f) u8=(%.4f,%.4f,%.4f,%.4f)\n",
-                         tc.kv_len, tc.tokens, tb, int(tc.paged), int(tc.gate), int(tc.outliers),
-                         int(tc.subnormal), rel_vs_u8, cos_vs_u8, got_i8[0], got_i8[1], got_i8[2],
-                         got_i8[3], got_u8[0], got_u8[1], got_u8[2], got_u8[3]);
-            SEPPIA_TEST_CHECK(false);
-        }
+        std::vector<double> ref_fp64;
 
-        if (tc.kv_len <= 2048) {
-            const auto ref_fp64 =
-                cpu_gqa_ref(q_h, k_h, v_h, tc.gate ? &gate_h : nullptr, k_d, k_hq * k_d,
-                            tc.tokens, pos0, &sparse_keys);
-            const double rel_vs_fp64 = rel_l2(got_i8, ref_fp64);
-            const double cos_vs_fp64 = cosine(got_i8, ref_fp64);
-            const double tol = tc.outliers ? 3.5e-2 : 1.0e-2;
-            if (!(std::isfinite(rel_vs_fp64) && rel_vs_fp64 < tol && cos_vs_fp64 > 0.999)) {
+        for (const int cc : {86, 70}) {  // m16n8k32 kernel, and the m8n8k4 one of cards below sm_80
+            sp.out = d_out_i8.get();
+            sp.cc = cc;
+            attn::gqa_prefill(sp, gpu.stream.get());
+            gpu.sync();
+
+            const auto got_i8 = bf16_download(d_out_i8);
+            const std::vector<double> u8_d(got_u8.begin(), got_u8.end());
+            const double rel_vs_u8 = rel_l2(got_i8, u8_d);
+            const double cos_vs_u8 = cosine(got_i8, u8_d);
+            const double u8_tol = tc.outliers ? 3.5e-2 : 1.0e-2;
+            if (!(std::isfinite(rel_vs_u8) && rel_vs_u8 < u8_tol && cos_vs_u8 > 0.9995)) {
                 std::fprintf(stderr,
-                             "FAIL gqa_i8tc kv=%d T=%d tb=%d paged=%d gate=%d out=%d rel_fp64=%.6g cos_fp64=%.6f rel_u8=%.6g\n",
-                             tc.kv_len, tc.tokens, tb, int(tc.paged), int(tc.gate), int(tc.outliers),
-                             rel_vs_fp64, cos_vs_fp64, rel_vs_u8);
+                             "FAIL gqa_i8tc vs u8 cc=%d kv=%d T=%d tb=%d paged=%d gate=%d out=%d sub=%d "
+                             "rel_u8=%.6g cos_u8=%.6f got=(%.4f,%.4f,%.4f,%.4f) u8=(%.4f,%.4f,%.4f,%.4f)\n",
+                             cc, tc.kv_len, tc.tokens, tb, int(tc.paged), int(tc.gate), int(tc.outliers),
+                             int(tc.subnormal), rel_vs_u8, cos_vs_u8, got_i8[0], got_i8[1], got_i8[2],
+                             got_i8[3], got_u8[0], got_u8[1], got_u8[2], got_u8[3]);
                 SEPPIA_TEST_CHECK(false);
+            }
+
+            if (tc.kv_len <= 2048) {
+                if (ref_fp64.empty()) {
+                    ref_fp64 = cpu_gqa_ref(q_h, k_h, v_h, tc.gate ? &gate_h : nullptr, k_d, k_hq * k_d,
+                                           tc.tokens, pos0, &sparse_keys);
+                }
+                const double rel_vs_fp64 = rel_l2(got_i8, ref_fp64);
+                const double cos_vs_fp64 = cosine(got_i8, ref_fp64);
+                const double tol = tc.outliers ? 3.5e-2 : 1.0e-2;
+                if (!(std::isfinite(rel_vs_fp64) && rel_vs_fp64 < tol && cos_vs_fp64 > 0.999)) {
+                    std::fprintf(stderr,
+                                 "FAIL gqa_i8tc cc=%d kv=%d T=%d tb=%d paged=%d gate=%d out=%d rel_fp64=%.6g cos_fp64=%.6f rel_u8=%.6g\n",
+                                 cc, tc.kv_len, tc.tokens, tb, int(tc.paged), int(tc.gate), int(tc.outliers),
+                                 rel_vs_fp64, cos_vs_fp64, rel_vs_u8);
+                    SEPPIA_TEST_CHECK(false);
+                }
             }
         }
     }
@@ -3901,6 +3906,105 @@ void test_qsa_wave_r6a_dispatch_and_slots(const GpuContext& gpu, bool fast) {
     }
 }
 
+// Dense prompts of any head grouping against f64; a token has the same bits read alone, in pieces or in one go, and with its pages
+// in any order.
+void test_gqa_prefill_dense_shapes(const GpuContext& gpu) {
+    struct Case { kv::Format fmt; int q_heads, kv_heads, ctx, window; bool gate, pos_dev; double q_size; bool inter = false; };
+    Rng rng(7001);
+    for (const Case& c : {Case{kv::Format::int8, 24, 4, 700, 0, false, false, 0.5}, {kv::Format::int8, 24, 4, 333, 0, true, true, 6.0},
+                          {kv::Format::int8, 16, 2, 260, 100, true, false, 3.0}, {kv::Format::int8, 5, 5, 97, 0, false, false, 30.0},
+                          {kv::Format::bf16, 24, 4, 700, 0, true, false, 0.5}, {kv::Format::bf16, 24, 4, 333, 40, false, false, 6.0},
+                          {kv::Format::bf16, 9, 1, 129, 0, false, true, 30.0}, {kv::Format::int8, 24, 4, 1, 0, false, false, 1.0},
+                          {kv::Format::int8, 24, 4, 200, 0, true, false, 1.0, true}, {kv::Format::int8, 3, 1, 2500, 0, false, false, 1.0}}) {
+        const attn::GqaShape shape{.q_heads = c.q_heads, .kv_heads = c.kv_heads, .head_dim = k_d};
+        const std::size_t kv_n = static_cast<std::size_t>(c.ctx) * c.kv_heads * k_d, q_n = static_cast<std::size_t>(c.ctx) * c.q_heads * k_d;
+        const int pages = (c.ctx + 15) / 16;
+        const std::size_t room = static_cast<std::size_t>(pages) * 16 * c.kv_heads;  // heads
+        const auto k = randn_bf16(rng, kv_n, 0.5), v = randn_bf16(rng, kv_n, 0.5), q = randn_bf16(rng, q_n, c.q_size);
+        const auto gate = c.gate ? randn_bf16(rng, q_n, 1.0) : std::vector<float>{};
+        DeviceArray<uint16_t> d_k(to_bf16(k)), d_v(to_bf16(v)), d_q(to_bf16(q)), d_gate(1);
+        const std::size_t gate_step = c.inter ? 2 * k_d : k_d;  // Qwen3.8 has q and gate side by side
+        if (c.gate) {
+            const auto g = to_bf16(gate);
+            std::vector<uint16_t> wide(q_n / k_d * gate_step);
+            for (std::size_t i = 0; i < q_n; ++i) wide[i / k_d * gate_step + i % k_d] = g[i];
+            d_gate = DeviceArray<uint16_t>(wide);
+        }
+        const std::size_t head_b = c.fmt == kv::Format::int8 ? k_d : 2 * k_d;
+        DeviceArray<uint8_t> kc(room * head_b), vc(room * head_b), aux(room * 32);
+        attn::GqaPackKv pk{};
+        pk.format = c.fmt; pk.k = d_k.get(); pk.v = d_v.get(); pk.tokens = c.ctx; pk.shape = shape;
+        pk.k_cache = kc.get(); pk.v_cache = vc.get(); pk.aux_cache = aux.get();
+        attn::gqa_pack_kv(pk, gpu.stream.get());
+        gpu.sync();
+        std::vector<int32_t> table(static_cast<std::size_t>(pages));
+        for (int i = 0; i < pages; ++i) table[static_cast<std::size_t>(i)] = pages - 1 - i;
+        const auto shuffled = [&](const DeviceArray<uint8_t>& from, std::size_t head_bytes) {
+            const auto h = from.download();
+            auto r = h;
+            const std::size_t page = head_bytes * 16 * static_cast<std::size_t>(c.kv_heads);
+            for (int i = 0; i < pages; ++i) {
+                std::copy_n(h.begin() + static_cast<std::ptrdiff_t>(page * i), page, r.begin() + static_cast<std::ptrdiff_t>(page * table[static_cast<std::size_t>(i)]));
+            }
+            return r;
+        };
+        DeviceArray<uint8_t> kc2(shuffled(kc, head_b)), vc2(shuffled(vc, head_b)), aux2(shuffled(aux, 32));
+        DeviceArray<int32_t> d_table(table);
+        const auto run = [&](const std::vector<int>& ends, bool paged) {
+            DeviceArray<uint16_t> out(q_n);
+            int at = 0;
+            for (const int end : ends) {
+                const std::size_t row = static_cast<std::size_t>(at) * c.q_heads * k_d;
+                DeviceArray<int64_t> pos(std::vector<int64_t>{at});
+                attn::GqaPrefill a{};
+                a.q = d_q.get() + row; a.gate = c.gate ? d_gate.get() + row / k_d * gate_step : nullptr; a.format = c.fmt;
+                if (c.inter) a.gate_head_stride = static_cast<int>(gate_step);
+                a.k_cache = paged ? kc2.get() : kc.get(); a.v_cache = paged ? vc2.get() : vc.get(); a.aux_cache = paged ? aux2.get() : aux.get();
+                a.tokens = end - at; a.window = c.window; a.out = out.get() + row; a.shape = shape; a.kv_len = end;
+                if (c.pos_dev) a.pos_dev = pos.get(); else a.pos0 = at;
+                if (paged) { a.block_table = d_table.get(); a.max_pages = pages; }
+                attn::gqa_prefill(a, gpu.stream.get());
+                gpu.sync();
+                at = end;
+            }
+            return out.download();
+        };
+        const auto got = run({c.ctx}, false);
+        SEPPIA_TEST_CHECK(run({c.ctx}, true) == got);
+        if (c.ctx > 90) {
+            SEPPIA_TEST_CHECK(run({77, 78, 80, c.ctx - 3, c.ctx}, true) == got);
+        }
+        std::vector<double> ref(q_n);
+        const int gqa = c.q_heads / c.kv_heads;
+        for (int t = 0; t < c.ctx; ++t) {
+            for (int h = 0; h < c.q_heads; ++h) {
+                const std::size_t row = (static_cast<std::size_t>(t) * c.q_heads + h) * k_d;
+                const int first = c.window > 0 ? std::max(0, t - c.window + 1) : 0;
+                std::vector<double> s;
+                for (int j = first; j <= t; ++j) {
+                    double dot = 0.0;
+                    for (int d = 0; d < k_d; ++d) dot += static_cast<double>(q[row + d]) * k[(static_cast<std::size_t>(j) * c.kv_heads + h / gqa) * k_d + d];
+                    s.push_back(dot / 16.0);
+                }
+                const double top = *std::max_element(s.begin(), s.end());
+                double sum = 0.0;
+                for (double& e : s) sum += e = std::exp(e - top);
+                for (int j = first; j <= t; ++j) {
+                    const double w = s[static_cast<std::size_t>(j - first)] / sum;
+                    for (int d = 0; d < k_d; ++d) ref[row + d] += w * v[(static_cast<std::size_t>(j) * c.kv_heads + h / gqa) * k_d + d];
+                }
+                if (c.gate) for (int d = 0; d < k_d; ++d) ref[row + d] *= sigmoid_f64(gate[row + d]);
+            }
+        }
+        std::vector<float> f(q_n);
+        for (std::size_t i = 0; i < q_n; ++i) f[i] = bf16_to_f32(got[i]);
+        const double rel = rel_l2(f, ref);
+        std::printf("  dense %s heads %d/%d ctx=%d window=%d gate=%d q=%.1f: rel=%.5f\n", std::string(kv::name_of(c.fmt)).c_str(), c.q_heads, c.kv_heads,
+                    c.ctx, c.window, c.gate, c.q_size, rel);
+        SEPPIA_TEST_CHECK(rel < (c.q_size > 10.0 ? 3e-2 : 1.2e-2));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3911,6 +4015,8 @@ int main(int argc, char** argv) {
         const bool fast = (argc > 1 && std::strcmp(argv[1], "--fast") == 0);
         std::printf("L0 kernels_gqa_qsa (head_dim=%d q=%d kv=%d fast=%d)\n", k_d, k_hq, k_hkv,
                     int(fast));
+        test_gqa_prefill_dense_shapes(gpu);
+        if (std::getenv("SEPPIA_ONLY_DENSE") != nullptr) return;
         test_gqa_prefill_sparse_i8tc_vs_fp64_oracle(gpu, fast);
         test_qsa_radix_tie_shortcircuit_deterministic(gpu);
         test_qsa_wave_r6a_dispatch_and_slots(gpu, fast);

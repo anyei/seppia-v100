@@ -7,6 +7,7 @@
 #include "kernels/common/mma.cuh"
 #include "models/common/vision/kernels/device.cuh"
 #include "models/nemochonk/arch.h"
+#include "models/nemochonk/vision_attention_sm70.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -372,6 +373,10 @@ void pixtral_vit_attn_fa_bf16(const void* q_bf16, const void* k_bf16, const void
                      is_aligned16(out_bf16) && is_aligned16(q_pad) && is_aligned16(k_pad) &&
                      is_aligned16(v_pad),
                  "pixtral_vit_attn_fa_bf16: pointers must be 16-byte aligned");
+    if (pixtral_wants_f16_tiles()) {
+        pixtral_vit_attn_f16_tiles(q_bf16, k_bf16, v_bf16, out_bf16, q_pad, k_pad, v_pad, tokens, seq_padded, stream);
+        return;
+    }
     const std::size_t total_vecs = static_cast<std::size_t>(k_pixtral_fa_heads) *
                                    static_cast<std::size_t>(seq_padded) *
                                    (PixtralFaTraits::k_head_dim / 8);

@@ -1,3 +1,4 @@
+#include "kernels/attn/gqa_prefill_dense_sm70.h"
 #include "kernels/attn/gqa_prefill_device.cuh"
 
 #include <algorithm>
@@ -288,6 +289,9 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
     if (dense_tokens > 0) {
         SEPPIA_CHECK(args.res_table == nullptr,
                      "gqa_prefill: dense path does not support res_table");
+    }
+    if (dense_tokens > 0 &&
+        (RotateQOut || !launch_gqa_prefill_dense_sm70(args, dense_tokens, kv_len, gate_hs, gate_rs, scale_log2e, stream))) {
         constexpr std::size_t k_smem =
             static_cast<std::size_t>(GqaDenseSmem<Tag::k_is_seal, HeadDim>::k_bytes);
         set_dynamic_smem_once(gqa_prefill_dense_tc_kernel<Tag, HeadDim, RotateQOut>, k_smem, true);

@@ -405,29 +405,31 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
     }
 }
 
-template <int M, l2::Evict Evict>
-__device__ __forceinline__ void dot512_q8_0_split(const weights::Dense& w, int phys_row,
-                                                  int chunk512_idx, int nchunks512,
+// Blocks * 32 values of a row of split q8_0 from its block row_blk on; global_blk is the same block in the whole matrix.
+// Blocks == 8: 16 lanes work, the others wait.
+template <int M, l2::Evict Evict, int Blocks = 16>
+__device__ __forceinline__ void dot_q8_0_split_at(const weights::Dense& w, std::size_t global_blk, int row_blk,
                                                   const int32_t* __restrict__ q8_qs,
                                                   const float2* __restrict__ q8_ds, int nblocks,
                                                   uint64_t wpol, int lane, float (&acc)[M]) {
-    const int blk_base = chunk512_idx << 4;
-    const std::size_t global_blk =
-        static_cast<std::size_t>(phys_row) * nchunks512 + chunk512_idx;
+    static_assert(Blocks == 16 || Blocks == 8);
     const auto* qs_u4 =
-        reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(w.data) + global_blk * 512);
+        reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(w.data) + global_blk * 32);
     const auto* ds_u32 =
-        reinterpret_cast<const uint32_t*>(static_cast<const uint16_t*>(w.scales) + global_blk * 16);
-    const uint4 qw = l2::ld_stream<Evict>(qs_u4 + lane, wpol);
-    const uint32_t d_pair = (lane < 8) ? detail::ld_u32_stream<Evict>(ds_u32 + lane, wpol) : 0u;
+        reinterpret_cast<const uint32_t*>(static_cast<const uint16_t*>(w.scales) + global_blk);
+    const bool on = lane < Blocks * 2;
+    const uint4 qw = on ? l2::ld_stream<Evict>(qs_u4 + lane, wpol) : make_uint4(0u, 0u, 0u, 0u);
+    const uint32_t d_pair =
+        (lane < Blocks / 2) ? detail::ld_u32_stream<Evict>(ds_u32 + lane, wpol) : 0u;
     const int sb = lane >> 1;
     const int half = lane & 1;
     const uint32_t d_w = __shfl_sync(0xFFFFFFFFu, d_pair, sb >> 1);
+    if (!on) return;
     const float d =
         quant_f16_to_f32(static_cast<uint16_t>((sb & 1) ? (d_w >> 16) : (d_w & 0xFFFFu)));
 #pragma unroll
     for (int m = 0; m < M; ++m) {
-        const std::size_t b = static_cast<std::size_t>(m) * nblocks + blk_base + sb;
+        const std::size_t b = static_cast<std::size_t>(m) * nblocks + row_blk + sb;
         const uint4 xq = __ldg(reinterpret_cast<const uint4*>(q8_qs + b * 8) + half);
         int32_t dp = __dp4a(static_cast<int32_t>(qw.x), static_cast<int32_t>(xq.x), 0);
         dp = __dp4a(static_cast<int32_t>(qw.y), static_cast<int32_t>(xq.y), dp);
@@ -435,6 +437,17 @@ __device__ __forceinline__ void dot512_q8_0_split(const weights::Dense& w, int p
         dp = __dp4a(static_cast<int32_t>(qw.w), static_cast<int32_t>(xq.w), dp);
         acc[m] = fmaf(d * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
     }
+}
+
+template <int M, l2::Evict Evict>
+__device__ __forceinline__ void dot512_q8_0_split(const weights::Dense& w, int phys_row,
+                                                  int chunk512_idx, int nchunks512,
+                                                  const int32_t* __restrict__ q8_qs,
+                                                  const float2* __restrict__ q8_ds, int nblocks,
+                                                  uint64_t wpol, int lane, float (&acc)[M]) {
+    const std::size_t global = static_cast<std::size_t>(phys_row) * nchunks512 + chunk512_idx;
+    dot_q8_0_split_at<M, Evict>(w, global << 4, chunk512_idx << 4, q8_qs, q8_ds, nblocks, wpol,
+                                lane, acc);
 }
 
 __device__ __forceinline__ void unpack_q5k_to_smem(uint32_t hdr, uint32_t vl, int lane,

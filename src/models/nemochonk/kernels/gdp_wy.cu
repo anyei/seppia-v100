@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "kernels/common/dispatch.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/sm70.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -51,6 +52,21 @@ struct alignas(16) GdpChunkCtrl {
 static_assert(sizeof(GdpChunkCtrl) == 8144u);
 static_assert((sizeof(GdpChunkCtrl) & 15u) == 0u);
 
+// The same on a V100, in the same place: its kernel computes in f32, so the matrices stay whole.
+struct alignas(16) GdpChunkCtrl70 {
+    float t00[16][16];
+    float t11[16][16];
+    float l10[16][16];
+    float p[16][32];
+    float beta[k_l_pad];
+    float exp_cg_k[k_l_pad];
+    float exp_dec_k[k_l_pad];
+    float exp_cg_q[k_q_pad];
+    float chunk_decay;
+    float pad[15];
+};
+static_assert(sizeof(GdpChunkCtrl70) == 5632u && sizeof(GdpChunkCtrl70) <= sizeof(GdpChunkCtrl));
+
 struct alignas(16) GdpPrepSmem {
     uint16_t k[k_l_pad * k_dk];
     uint16_t q[k_q_pad * k_dk];
@@ -88,6 +104,15 @@ __device__ __forceinline__ int div3_u32(int u) {
     return (u * 11) >> 5;
 }
 
+#if SEPPIA_SM70_SHIMS
+using kernels::sm70::mbarrier_arrive;
+using kernels::sm70::mbarrier_init;
+using kernels::sm70::mbarrier_wait_parity;
+
+__device__ __forceinline__ void mbarrier_arrive_cp_async_noinc(uint64_t* bar) {
+    mbarrier_arrive(bar);
+}
+#else
 __device__ __forceinline__ void mbarrier_init(uint64_t* bar, uint32_t arrive_count) {
     const uint32_t addr = kernels::smem_addr(bar);
     asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(addr), "r"(arrive_count) : "memory");
@@ -125,6 +150,7 @@ __device__ __forceinline__ void mbarrier_wait_parity(uint64_t* bar, uint32_t par
                  : "memory");
 #endif
 }
+#endif
 
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
@@ -383,7 +409,11 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
     }
     __syncthreads();
 
+#if SEPPIA_SM70_SHIMS
+    auto& dst = reinterpret_cast<GdpChunkCtrl70&>(ctrl_buf[static_cast<std::size_t>(hi) * num_chunks + ci]);
+#else
     GdpChunkCtrl& dst = ctrl_buf[static_cast<std::size_t>(hi) * num_chunks + ci];
+#endif
 
     if (wid == 0 || wid == 1) {
         const int base_u = (wid == 0) ? 0 : 16;
@@ -418,14 +448,22 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
             if (lane < 16) {
 #pragma unroll
                 for (int r = 0; r < 16; ++r) {
+#if SEPPIA_SM70_SHIMS
+                    dst.t00[r][lane] = tv[r];
+#else
                     split_bf16_3(tv[r], dst.t00_b0[r][lane], dst.t00_b1[r][lane],
                                  dst.t00_b2[r][lane]);
+#endif
                 }
             }
         } else if (lane < 16) {
 #pragma unroll
             for (int r = 0; r < 16; ++r) {
+#if SEPPIA_SM70_SHIMS
+                dst.t11[r][lane] = tv[r];
+#else
                 split_bf16_3(tv[r], dst.t11_b0[r][lane], dst.t11_b1[r][lane], dst.t11_b2[r][lane]);
+#endif
             }
         }
     } else if (wid == 2) {
@@ -439,7 +477,11 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
                     (u_r < k_l) ? (smem.beta[u_r] * smem.inv_k[u_r] * inv_c *
                                    smem.decay_mat[div3_u32(u_r)][t_c] * smem.a_mat[u_r][lane])
                                 : 0.0f;
+#if SEPPIA_SM70_SHIMS
+                dst.l10[r][lane] = val;
+#else
                 split_bf16_3(val, dst.l10_b0[r][lane], dst.l10_b1[r][lane], dst.l10_b2[r][lane]);
+#endif
             }
         }
     } else {
@@ -450,7 +492,11 @@ gdp_prefill_prepare_kernel(const __nv_bfloat16* __restrict__ qkv,
             const bool ok = (r < valid) && (lane <= r * k_r + (k_r - 1));
             const float val =
                 ok ? (smem.inv_q[r] * inv_c * smem.decay_mat[r][t_c] * smem.p_mat[r][lane]) : 0.0f;
+#if SEPPIA_SM70_SHIMS
+            dst.p[r][lane] = val;
+#else
             split_bf16_3(val, dst.p_b0[r][lane], dst.p_b1[r][lane], dst.p_b2[r][lane]);
+#endif
         }
     }
 }
@@ -841,6 +887,195 @@ gdp_prefill_scan_ring_kernel(const __nv_bfloat16* __restrict__ qkv,
     }
 }
 
+// The scan for a V100. The other one cuts f32 into three bf16 for the tensor cores; here f32 itself is a third of the work of
+// emulating that, and rounds less. A warp has 4 rows of the state, lane l its columns 4l to 4l + 3, all in registers.
+constexpr int k_rows70 = 4;
+
+struct alignas(16) GdpScanSmem70 {
+    GdpChunkCtrl70 ctrl;
+    float x[4][k_rows70][k_chunk + k_l];   // state times q and k, by warp
+    float d[4][k_rows70][k_l_pad];
+    float4 dd[4][k_l_pad];                 // d, decayed, by update: one read for the 4 rows
+};
+
+__device__ __forceinline__ float4 bf16x4_to_f32(uint2 v) {
+    return make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xFFFF0000u), __uint_as_float(v.y << 16),
+                       __uint_as_float(v.y & 0xFFFF0000u));
+}
+__device__ __forceinline__ float dot4(float4 a, float4 b, float acc) {
+    return fmaf(a.w, b.w, fmaf(a.z, b.z, fmaf(a.y, b.y, fmaf(a.x, b.x, acc))));
+}
+
+// Adds 2 * Half values over the lanes of a warp; lane l ends with sum l in p[0]. A template: as a loop it is not unrolled.
+template <int Half>
+__device__ __forceinline__ void add_by_halves(float (&p)[32], int lane) {
+    const bool high = (lane & Half) != 0;
+#pragma unroll
+    for (int i = 0; i < Half; ++i) {
+        const float keep = high ? p[Half + i] : p[i], give = high ? p[i] : p[Half + i];
+        p[i] = keep + __shfl_xor_sync(0xFFFFFFFFu, give, Half);
+    }
+    if constexpr (Half > 1) add_by_halves<Half / 2>(p, lane);
+}
+
+template <int VTile>
+__global__ void __launch_bounds__(VTile * 8, 32 / VTile)
+gdp_prefill_scan_sm70_kernel(const __nv_bfloat16* __restrict__ qkv, const GdpChunkCtrl* __restrict__ ctrl_buf,
+                             float* __restrict__ rec_state, __nv_bfloat16* __restrict__ out, int strip_tokens, int heads,
+                             int channels, int num_chunks) {
+    constexpr int k_threads = VTile * 8, k_vecs = static_cast<int>(sizeof(GdpChunkCtrl70) / 16), k_per = (k_vecs + k_threads - 1) / k_threads;
+    constexpr int k_all = k_chunk + k_l;
+    __shared__ GdpScanSmem70 smem;
+    const int hi = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int row0 = static_cast<int>(blockIdx.y) * VTile + warp * k_rows70;
+    const std::size_t kq_at = static_cast<std::size_t>(hi) * k_dk + lane * 4;
+    const std::size_t v_at = static_cast<std::size_t>(1 + k_r) * heads * k_dk + static_cast<std::size_t>(hi) * k_dv + row0;
+    // The small matrices: a lane has index u (0 to 15) of rows r and r + 2.
+    const int u = lane & 15, r = lane >> 4;
+
+    float4 s[k_rows70];
+    float4* const state = reinterpret_cast<float4*>(rec_state + (static_cast<std::size_t>(hi) * k_dv + row0) * k_dk);
+#pragma unroll
+    for (int i = 0; i < k_rows70; ++i) s[i] = state[i * (k_dk / 4) + lane];
+
+    // Everything of a chunk is read one chunk ahead: q (0 to 9) and k (10 to 39) as the last one lets go of the registers.
+    uint2 a[k_all];
+    uint4 ctrl[k_per];
+    uint32_t v[2];  // of u and 16 + u: rows r and r + 2
+    const auto fetch_a = [&](int c, int i) {
+        const int up = i - k_chunk, ct = i < k_chunk ? i : div3_u32(up), t = c * k_chunk + ct;
+        const std::size_t at = i < k_chunk ? 0 : static_cast<std::size_t>(1 + up - ct * k_r) * heads * k_dk;
+        a[i] = c < num_chunks && t < strip_tokens
+                   ? __ldg(reinterpret_cast<const uint2*>(qkv + static_cast<std::size_t>(t) * channels + at + kq_at))
+                   : make_uint2(0u, 0u);
+    };
+    const auto fetch_rest = [&](int c) {
+        if (c >= num_chunks) return;
+        const auto* const from = reinterpret_cast<const uint4*>(ctrl_buf + static_cast<std::size_t>(hi) * num_chunks + c);
+#pragma unroll
+        for (int i = 0; i < k_per; ++i) {
+            if (tid + i * k_threads < k_vecs) ctrl[i] = __ldg(from + tid + i * k_threads);
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int up = h * 16 + u, ct = div3_u32(up), t = c * k_chunk + ct;
+            v[h] = 0u;
+            if (up < k_l && t < strip_tokens) {
+                const auto* const p = reinterpret_cast<const uint16_t*>(qkv) + static_cast<std::size_t>(t) * channels + v_at +
+                                      static_cast<std::size_t>(up - ct * k_r) * heads * k_dv + r;
+                v[h] = __ldg(p) | static_cast<uint32_t>(__ldg(p + 2)) << 16;
+            }
+        }
+    };
+#pragma unroll
+    for (int i = 0; i < k_all; ++i) fetch_a(0, i);
+    fetch_rest(0);
+
+    auto& x = smem.x[warp];
+    auto& d = smem.d[warp];
+    auto& dd = smem.dd[warp];
+#pragma unroll 1
+    for (int c = 0; c < num_chunks; ++c) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < k_per; ++i) {
+            if (tid + i * k_threads < k_vecs) reinterpret_cast<uint4*>(&smem.ctrl)[tid + i * k_threads] = ctrl[i];
+        }
+        const uint32_t v_now[2] = {v[0], v[1]};
+        __syncthreads();
+        fetch_rest(c + 1);
+
+        // State times q and k: 32 dot products at once, whose 32 parts are added by halves, so that each lane ends with one.
+#pragma unroll
+        for (int g = 0; g < k_all; g += 8) {
+            float p[32];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float4 w = bf16x4_to_f32(a[g + i]);
+#pragma unroll
+                for (int j = 0; j < k_rows70; ++j) p[i * k_rows70 + j] = dot4(s[j], w, 0.0f);
+            }
+            add_by_halves<16>(p, lane);
+            x[lane & 3][g + (lane >> 2)] = p[0];
+        }
+#pragma unroll
+        for (int i = 0; i < k_chunk; ++i) fetch_a(c + 1, i);
+        __syncwarp();
+
+        const GdpChunkCtrl70& m = smem.ctrl;
+        // Row i of a matrix (4 x float4) times 16 values of rows r and r + 2.
+        const auto times16 = [&](const float* mat, const float (&y)[k_rows70][k_l_pad], int from, float (&acc)[2]) {
+#pragma unroll
+            for (int q = 0; q < 16; q += 4) {
+                const float4 w = *reinterpret_cast<const float4*>(mat + q);
+                acc[0] = dot4(w, *reinterpret_cast<const float4*>(&y[r][from + q]), acc[0]);
+                acc[1] = dot4(w, *reinterpret_cast<const float4*>(&y[r + 2][from + q]), acc[1]);
+            }
+        };
+        const auto residual = [&](int up, uint32_t vals, float (&y)[2]) {
+            const float e = m.exp_cg_k[up], b = m.beta[up];
+            const bool ok = up < k_l;
+            y[0] = ok ? b * fmaf(-e, x[r][k_chunk + up], __uint_as_float(vals << 16)) : 0.0f;
+            y[1] = ok ? b * fmaf(-e, x[r + 2][k_chunk + up], __uint_as_float(vals & 0xFFFF0000u)) : 0.0f;
+        };
+        float y0[2], y1[2];
+        residual(u, v_now[0], y0);
+        residual(16 + u, v_now[1], y1);
+        d[r][u] = y0[0], d[r + 2][u] = y0[1];
+        __syncwarp();
+        float d0[2] = {}, l[2] = {}, d1[2] = {}, o[2] = {};
+        times16(m.t00[u], d, 0, d0);
+        __syncwarp();
+        d[r][u] = d0[0], d[r + 2][u] = d0[1];
+        __syncwarp();
+        times16(m.l10[u], d, 0, l);
+        d[r][16 + u] = y1[0] - l[0], d[r + 2][16 + u] = y1[1] - l[1];
+        __syncwarp();
+        times16(m.t11[u], d, 16, d1);
+        __syncwarp();
+        d[r][16 + u] = d1[0], d[r + 2][16 + u] = d1[1];
+        const float dec0 = m.exp_dec_k[u], dec1 = m.exp_dec_k[16 + u];
+        reinterpret_cast<float*>(&dd[u])[r] = d0[0] * dec0;
+        reinterpret_cast<float*>(&dd[u])[r + 2] = d0[1] * dec0;
+        reinterpret_cast<float*>(&dd[16 + u])[r] = d1[0] * dec1;
+        reinterpret_cast<float*>(&dd[16 + u])[r + 2] = d1[1] * dec1;
+        __syncwarp();
+        const int t = c * k_chunk + u;
+        if (u < k_chunk && t < strip_tokens) {
+            times16(m.p[u], d, 0, o);
+            times16(m.p[u] + 16, d, 16, o);
+            const float e = m.exp_cg_q[u];
+            __nv_bfloat16* const to = out + static_cast<std::size_t>(t) * heads * k_dv + static_cast<std::size_t>(hi) * k_dv + row0 + r;
+            to[0] = __float2bfloat16(fmaf(e, x[r][u], o[0]));
+            to[2] = __float2bfloat16(fmaf(e, x[r + 2][u], o[1]));
+        }
+
+        float upd[k_rows70][4] = {};
+#pragma unroll
+        for (int i = 0; i < k_l; ++i) {
+            const float4 w = bf16x4_to_f32(a[k_chunk + i]);
+            fetch_a(c + 1, k_chunk + i);
+            const float4 dv = dd[i];
+            const float f[k_rows70] = {dv.x, dv.y, dv.z, dv.w};
+#pragma unroll
+            for (int j = 0; j < k_rows70; ++j) {
+                upd[j][0] = fmaf(f[j], w.x, upd[j][0]);
+                upd[j][1] = fmaf(f[j], w.y, upd[j][1]);
+                upd[j][2] = fmaf(f[j], w.z, upd[j][2]);
+                upd[j][3] = fmaf(f[j], w.w, upd[j][3]);
+            }
+        }
+        const float ch_dec = m.chunk_decay;
+#pragma unroll
+        for (int j = 0; j < k_rows70; ++j) {
+            s[j] = make_float4(fmaf(s[j].x, ch_dec, upd[j][0]), fmaf(s[j].y, ch_dec, upd[j][1]), fmaf(s[j].z, ch_dec, upd[j][2]),
+                               fmaf(s[j].w, ch_dec, upd[j][3]));
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < k_rows70; ++i) state[i * (k_dk / 4) + lane] = s[i];
+}
+
 int current_device_sms() {
     static std::atomic<int> cached_sms[32]{};
     int dev = 0;
@@ -856,6 +1091,16 @@ int current_device_sms() {
     int sms = 0;
     CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
     return sms;
+}
+
+int current_device_major() {
+    static std::atomic<int> cached[32]{};
+    int dev = 0, major = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev >= 0 && dev < 32 && (major = cached[dev].load(std::memory_order_relaxed)) > 0) return major;
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+    if (dev >= 0 && dev < 32) cached[dev].store(major, std::memory_order_relaxed);
+    return major;
 }
 
 template <int VTile, int Stages>
@@ -916,6 +1161,8 @@ void gdp_prefill_wy(const void* qkv_bf16, const void* a_bf16, const void* b_bf16
     const int out_dim = shape.out_dim();
     const int sms = current_device_sms();
     const bool use_stage4 = (heads * (k_dv / 16) <= sms);
+    const bool sm70 = current_device_major() == 7;
+    constexpr int k_v70 = 8;  // rows of the state per block: 16 took 1.5 times as long
     auto s = static_cast<cudaStream_t>(stream);
 
     for (int t0 = 0; t0 < tokens; t0 += k_wy_strip_tokens) {
@@ -933,7 +1180,11 @@ void gdp_prefill_wy(const void* qkv_bf16, const void* a_bf16, const void* b_bf16
             shape.decay_min);
         CUDA_CHECK(cudaGetLastError());
 
-        if (use_stage4) {
+        if (sm70) {
+            gdp_prefill_scan_sm70_kernel<k_v70><<<dim3(static_cast<unsigned>(heads), k_dv / k_v70), k_v70 * 8, 0, s>>>(
+                qkv_s, ctrl_buf, rec_state_f32, out_s, strip_t, heads, channels, num_chunks);
+            CUDA_CHECK(cudaGetLastError());
+        } else if (use_stage4) {
             launch_scan_ring<16, 4>(qkv_s, ctrl_buf, rec_state_f32, out_s, strip_t, heads, channels,
                                     num_chunks, s);
         } else {

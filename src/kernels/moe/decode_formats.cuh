@@ -4,6 +4,7 @@
 #include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/common/quant_decode.cuh"
 #include "kernels/common/s8tc_moe_layout.h"
+#include "kernels/common/sm70.cuh"
 #include "kernels/moe/common.cuh"
 #include "kernels/moe/nvfp4_decode.h"
 
@@ -130,10 +131,14 @@ __device__ __forceinline__ uint32_t e2m1x4_lut_s8x4(uint32_t u16, uint32_t lut_l
 __device__ __forceinline__ void mma_m16n8k32_s8_z(int32_t (&d)[4], const uint32_t (&a)[4],
                                                   uint32_t b0, uint32_t b1) {
     const int32_t z = 0;
+#if SEPPIA_SM70_SHIMS
+    sm70::mma_m16n8_init<sm70::DotS8>(d, a, b0, b1, z);
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
                  : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(z));
+#endif
 }
 
 

@@ -3,6 +3,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/dispatch.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/sm70_gemm.cuh"
 #include "kernels/dense/dense.h"
 
 #include <cuda_bf16.h>
@@ -327,6 +328,15 @@ void launch_w8a8_gemm(const W8A8Gemm& args, const gpu::Facts& facts, Stream stre
     auto* y = static_cast<uint16_t*>(args.y_bf16);
 
     const int sms = facts.sms > 0 ? facts.sms : 80;
+    const auto aligned = [](const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u; };
+    // V100: same integers on its f16 tensor cores; no gain on small or short-k shapes.
+    if (facts.cc() < 80 && static_cast<int64_t>(args.m) * args.n >= 128 * 128 && args.k >= 512 &&
+        args.k % 16 == 0 && args.ldx % 16 == 0 && args.ldw % 16 == 0 && aligned(x) && aligned(w)) {
+        sm70gemm::launch_gemm_sm70<sm70gemm::I8In<k_sign_mag>>(x, args.ldx, w, args.ldw, args.x_scales, args.w_scales, y,
+                                                               args.ldy, args.m, args.n, args.k, sms, stream);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const int ctas_128x128 = ((args.m + 127) / 128) * ((args.n + 127) / 128);
     const int ctas_128x64 = ((args.m + 127) / 128) * ((args.n + 63) / 64);
 
@@ -345,7 +355,7 @@ void launch_w8a8_gemm(const W8A8Gemm& args, const gpu::Facts& facts, Stream stre
 
 bool supports_w8a8_gemm(int m, int n, int k, int ldx, int ldw, int ldy,
                         const gpu::Facts& facts) noexcept {
-    return facts.cc_major >= 8 && m > 0 && n > 0 && k >= 32 && (k % 32) == 0 && ldx >= k &&
+    return facts.cc_major >= 7 && m > 0 && n > 0 && k >= 32 && (k % 32) == 0 && ldx >= k &&
            (ldx % 16) == 0 && ldw >= k && (ldw % 16) == 0 && ldy >= n;
 }
 

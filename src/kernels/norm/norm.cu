@@ -149,10 +149,16 @@ swiglu_kernel(const T* __restrict__ x, T* __restrict__ out, int rows, int cols) 
 
 template <class T>
 __global__ void __launch_bounds__(k_block_threads)
-swiglu_split_kernel(const T* gate, const T* __restrict__ up, T* out, std::size_t count) {
+swiglu_split_kernel(const T* gate, const T* __restrict__ up, T* out, std::size_t count, float limit) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * k_block_threads + threadIdx.x;
     if (i >= count) return;
-    out[i] = from_f32<T>(silu_f32(to_f32(gate[i])) * to_f32(up[i]));
+    float g = to_f32(gate[i]);
+    float u = to_f32(up[i]);
+    if (limit > 0.0f) {  // comparisons, not fminf: a NaN must stay a NaN
+        g = g > limit ? limit : g;
+        u = u > limit ? limit : (u < -limit ? -limit : u);
+    }
+    out[i] = from_f32<T>(silu_f32(g) * u);
 }
 
 template <class T>
@@ -229,13 +235,13 @@ void launch_swiglu(const T* x, T* out, int rows, int cols, cudaStream_t stream) 
 }
 
 template <class T>
-void launch_swiglu_split(const T* gate, const T* up, T* out, std::size_t count,
+void launch_swiglu_split(const T* gate, const T* up, T* out, std::size_t count, float limit,
                          cudaStream_t stream) {
     if (count == 0) return;
     SEPPIA_CHECK(gate != nullptr && up != nullptr && out != nullptr,
                  "norm::swiglu_split: null pointer");
     swiglu_split_kernel<T><<<blocks_for(count, k_block_threads), k_block_threads, 0, stream>>>(
-        gate, up, out, count);
+        gate, up, out, count, limit);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -385,13 +391,13 @@ void swiglu(const float* x, float* out, int rows, int cols, cudaStream_t stream)
 }
 
 void swiglu_split(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,
-                  std::size_t count, cudaStream_t stream) {
-    launch_swiglu_split(gate, up, out, count, stream);
+                  std::size_t count, cudaStream_t stream, float limit) {
+    launch_swiglu_split(gate, up, out, count, limit, stream);
 }
 
 void swiglu_split(const float* gate, const float* up, float* out, std::size_t count,
-                  cudaStream_t stream) {
-    launch_swiglu_split(gate, up, out, count, stream);
+                  cudaStream_t stream, float limit) {
+    launch_swiglu_split(gate, up, out, count, limit, stream);
 }
 
 }  // namespace seppia::kernels::norm

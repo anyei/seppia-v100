@@ -805,6 +805,141 @@ void test_small_sm_gates_router_occupancy_guard(const GpuContext& ctx) {
     }
 }
 
+// 256 experts, softmax, top 8, up to 8 rows: the compact V100 kernel and the shared one, with and without the extra row.
+void test_softmax_256_against_fp64(GpuContext& ctx) {
+    constexpr int k_h = 2048, k_e = 256, k_top = 8;
+    const auto sz = [](int a, int b) { return static_cast<std::size_t>(a) * static_cast<std::size_t>(b); };
+    const auto to_bits = [](const std::vector<float>& a) {
+        std::vector<uint16_t> b(a.size());
+        for (std::size_t i = 0; i < a.size(); ++i) b[i] = f32_to_bf16(a[i]);
+        return b;
+    };
+    for (int m = 1; m <= 8; ++m) {
+        LockGen gen(77 + m);
+        const auto w = gen.vec_bf16(sz(k_e, k_h), 0.03f), x = gen.vec_bf16(sz(m, k_h), 0.8f), extra = gen.vec_bf16(k_h, 0.03f);
+        DeviceArray<uint16_t> dw(to_bits(w)), dx(to_bits(x)), de(to_bits(extra));
+        const auto dot = [&](const float* a, const float* b) {
+            double s = 0;
+            for (int h = 0; h < k_h; ++h) s += static_cast<double>(a[h]) * b[h];
+            return s;
+        };
+        for (const bool with_extra : {false, true}) {
+            for (const bool own_card : {true, false}) {
+                gpu::Facts facts = ctx.facts;
+                if (!own_card) {  // no card has this number: takes the shared kernel
+                    facts.cc_major = 6;
+                    facts.cc_minor = 9;
+                }
+                DeviceArray<float> logits(sz(8, k_e)), wts(sz(m, k_top));
+                DeviceArray<int32_t> idx(sz(m, k_top));
+                DeviceArray<uint16_t> extra_out(m);
+                DeviceArray<uint32_t> cnt(16);
+                cnt.zero(ctx.stream.get());
+                kdense::Router a{};
+                a.x_bf16 = dx.get();
+                a.m = m;
+                a.w_bf16 = dw.get();
+                a.idx = idx.get();
+                a.wts = wts.get();
+                a.hidden = k_h;
+                a.experts = k_e;
+                a.top_k = k_top;
+                a.score = RouterScore::softmax;
+                a.workspace = kdense::Workspace{logits.get(), logits.bytes(), cnt.get(), cnt.bytes()};
+                if (with_extra) {
+                    a.extra_row_w_bf16 = de.get();
+                    a.extra_row_out_bf16 = extra_out.get();
+                }
+                kdense::router(a, facts, ctx.paths, ctx.stream.get());
+                ctx.sync();
+                const auto gi = idx.download();
+                const auto gw = wts.download();
+                const auto ge = extra_out.download();
+                for (int r = 0; r < m; ++r) {
+                    std::vector<float> ref(k_e);
+                    for (int e = 0; e < k_e; ++e) ref[e] = static_cast<float>(dot(&x[sz(r, k_h)], &w[sz(e, k_h)]));
+                    std::vector<int32_t> ri;
+                    std::vector<float> rw;
+                    ref_topk_row(ref.data(), nullptr, k_e, k_top, RouterScore::softmax, 1.0f, ri, rw);
+                    for (int k = 0; k < k_top; ++k) {
+                        SEPPIA_TEST_CHECK(gi[sz(r, k_top) + k] == ri[k]);
+                        SEPPIA_TEST_CHECK(std::fabs(gw[sz(r, k_top) + k] - rw[k]) <= 1e-5f);
+                    }
+                    if (with_extra) {
+                        const double s = dot(&x[sz(r, k_h)], extra.data());
+                        SEPPIA_TEST_CHECK(std::fabs(bf16_to_f32(ge[r]) - s) <= std::fabs(s) / 128 + 1e-3);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Row limit on the device, equal experts, NaN and infinity: the card's own kernel against the shared one.
+void test_softmax_256_limits_and_odd_values(GpuContext& ctx) {
+    constexpr int k_h = 2048, k_e = 256, k_top = 8;
+    const auto sz = [](int a, int b) { return static_cast<std::size_t>(a) * static_cast<std::size_t>(b); };
+    enum class Odd { none, equal_rows, nan_expert, inf_expert, nan_token, zero_token };
+    for (const int m : {1, 7, 8, 20}) {
+        for (const Odd odd : {Odd::none, Odd::equal_rows, Odd::nan_expert, Odd::inf_expert, Odd::nan_token, Odd::zero_token}) {
+            LockGen gen(177 + m);
+            auto w = gen.vec_bf16(sz(k_e, k_h), 0.03f), x = gen.vec_bf16(sz(m, k_h), 0.8f);
+            const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+            if (odd == Odd::equal_rows) {
+                for (int e = 1; e < k_e; ++e) std::copy_n(w.begin(), k_h, w.begin() + static_cast<std::ptrdiff_t>(sz(e, k_h)));
+            }
+            if (odd == Odd::nan_expert) w[sz(100, k_h) + 5] = nan;
+            if (odd == Odd::inf_expert) w[sz(37, k_h) + 9] = inf;
+            if (odd == Odd::nan_token) x[sz(m - 1, k_h) + 3] = nan;
+            if (odd == Odd::zero_token) std::fill_n(x.begin() + static_cast<std::ptrdiff_t>(sz(m - 1, k_h)), k_h, 0.0f);
+            std::vector<uint16_t> wb(w.size()), xb(x.size());
+            for (std::size_t i = 0; i < w.size(); ++i) wb[i] = f32_to_bf16(w[i]);
+            for (std::size_t i = 0; i < x.size(); ++i) xb[i] = f32_to_bf16(x[i]);
+            DeviceArray<uint16_t> dw(wb), dx(xb);
+            for (const int live : {-1, 0, 5, 8, 12, 20}) {  // -1: no limit given
+                std::vector<int32_t> gi[2];
+                std::vector<float> gw[2];
+                for (const int shared : {0, 1}) {
+                    gpu::Facts facts = ctx.facts;
+                    if (shared != 0) {
+                        facts.cc_major = 6;
+                        facts.cc_minor = 9;
+                    }
+                    DeviceArray<float> logits(sz(32, k_e)), wts(sz(m, k_top));
+                    DeviceArray<int32_t> idx(sz(m, k_top)), limit(std::vector<int32_t>{live});
+                    DeviceArray<uint32_t> cnt(16);
+                    cnt.zero(ctx.stream.get());
+                    kdense::Router a{};
+                    a.x_bf16 = dx.get();
+                    a.m = m;
+                    a.w_bf16 = dw.get();
+                    a.idx = idx.get();
+                    a.wts = wts.get();
+                    a.hidden = k_h;
+                    a.experts = k_e;
+                    a.top_k = k_top;
+                    a.score = RouterScore::softmax;
+                    a.active_rows_dev = live < 0 ? nullptr : limit.get();
+                    a.workspace = kdense::Workspace{logits.get(), logits.bytes(), cnt.get(), cnt.bytes()};
+                    kdense::router(a, facts, ctx.paths, ctx.stream.get());
+                    ctx.sync();
+                    gi[shared] = idx.download();
+                    gw[shared] = wts.download();
+                }
+                int bad = 0;
+                for (std::size_t i = 0; i < gi[0].size(); ++i) {
+                    const float a = gw[0][i], b = gw[1][i];
+                    const bool same = (std::isnan(a) && std::isnan(b)) || std::fabs(a - b) <= 1e-5f;
+                    const bool off = live >= 0 && static_cast<int>(i) / k_top >= live;
+                    bad += gi[0][i] != gi[1][i] || !same || (off && (gi[0][i] != -1 || a != 0.0f));
+                }
+                if (bad != 0) std::printf("m %d odd %d live %d: %d of %zu differ\n", m, static_cast<int>(odd), live, bad, gi[0].size());
+                SEPPIA_TEST_CHECK(bad == 0);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -813,6 +948,8 @@ int main() {
         GpuContext ctx;
         test_standalone_topk_edge_cases(ctx);
         test_exhaustive_topk_bit_exact(ctx);
+        test_softmax_256_against_fp64(ctx);
+        test_softmax_256_limits_and_odd_values(ctx);
         test_fused_router_and_graph_28_calls(ctx);
         test_small_sm_gates_router_occupancy_guard(ctx);
     });

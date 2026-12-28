@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/s8tc_moe_layout.h"
+#include "kernels/common/sm70_s8.cuh"
 #include "kernels/moe/decode_formats.cuh"
 
 #include <cuda_bf16.h>
@@ -360,7 +361,13 @@ __device__ __forceinline__ void s8tc_mma_sub_q4_iq4(
         uint32_t b1 = 0u;
         load_b(bt, blk, b0, b1);
         int32_t d_int[4];
+#if SEPPIA_SM70_SHIMS
+        // k_m1 on sm_70: load_b fills b0/b1 on every lane, not only for gid 0.
+        if constexpr (k_m1) sm70::s8_one_column(d_int, a_op[0], a_op[1], a_op[2], a_op[3], b0, b1);
+        else mma_m16n8k32_s8_z(d_int, a_op, b0, b1);
+#else
         mma_m16n8k32_s8_z(d_int, a_op, b0, b1);
+#endif
         float2 xd0{};
         float2 xd1{};
         load_ds(bt, blk, xd0, xd1);

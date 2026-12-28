@@ -81,6 +81,44 @@ __device__ __forceinline__ void warp_argmax_id(float& val, int32_t& id) {
     }
 }
 
+inline constexpr int32_t k_no_id = 0x7FFFFFFF;
+
+// A value and its id as one number that sorts like topk_better(): higher value first, then lower id. Compact and without
+// branches, for kernels whose code is never in the cache. Not for NaN.
+__device__ __forceinline__ uint64_t rank_key(float v, int32_t id) {
+    const auto bits = static_cast<int32_t>(__float_as_uint(v + 0.0f));  // -0 becomes 0
+    const uint32_t up = static_cast<uint32_t>(bits) ^ (static_cast<uint32_t>(bits >> 31) | 0x80000000u);
+    return static_cast<uint64_t>(up) << 32 | (~static_cast<uint32_t>(id) ^ 0x80000000u);
+}
+__device__ __forceinline__ float key_value(uint64_t key) {
+    const auto up = static_cast<int32_t>(key >> 32);
+    return __uint_as_float(static_cast<uint32_t>(up) ^ (static_cast<uint32_t>(~up >> 31) | 0x80000000u));
+}
+__device__ __forceinline__ int32_t key_id(uint64_t key) {
+    return static_cast<int32_t>(~static_cast<uint32_t>(key) ^ 0x80000000u);
+}
+
+__device__ __forceinline__ uint64_t exchange_key(uint64_t key, int o, bool larger) {
+    const uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, key, o);
+    return (other > key) == larger ? other : key;
+}
+// Afterwards lane 0 has the largest.
+__device__ __forceinline__ uint64_t sort_warp(uint64_t key, int lane) {
+#pragma unroll 1
+    for (int k = 2; k <= 32; k <<= 1) {
+#pragma unroll 1
+        for (int o = k >> 1; o > 0; o >>= 1) key = exchange_key(key, o, ((lane & o) == 0) == ((lane & k) == 0));
+    }
+    return key;
+}
+// The largest 32 of two sorted lists, the second given backwards.
+__device__ __forceinline__ uint64_t merge_warp(uint64_t key, uint64_t reversed, int lane) {
+    key = key > reversed ? key : reversed;
+#pragma unroll 1
+    for (int o = 16; o > 0; o >>= 1) key = exchange_key(key, o, (lane & o) == 0);
+    return key;
+}
+
 __device__ __forceinline__ float softplus_sqrt_f32(float z) {
     const float sp = (z > 20.0f) ? z : log1pf(expf(z));
     return sqrtf(fmaxf(sp, 0.0f));

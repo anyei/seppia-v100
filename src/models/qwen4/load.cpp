@@ -20,6 +20,7 @@
 #include "kernels/moe/moe.h"
 #include "lora/fold_arena.h"
 #include "lora/lora.h"
+#include "models/common/dflash2_config.h"
 #include "models/common/adapter_stage.h"
 #include "models/common/exl3_host.h"
 #include "models/common/qcache.h"
@@ -1052,6 +1053,11 @@ class Loader {
              .allow_raw = allow_raw_fallback});
     }
 
+    // For the layers that follow: experts in RAM are divided over the CPUs like this. Null: not divided.
+    void divide_experts(const NodeRows* split) noexcept { node_rows_ = split; }
+    // The largest share of a layer's pages that are not in the RAM of their CPU; 1 if the system does not say.
+    double misplaced_experts() const noexcept { return misplaced_; }
+
     weights::Expert experts_for_layer(int layer, int num_experts, int inter, int hidden,
                                       std::string_view hf_layer_prefix = {},
                                       std::vector<cuda::PinnedHost>* moe_pinned = nullptr) {
@@ -1059,9 +1065,10 @@ class Loader {
         ex.gate_up = weights::GateUpLayout::split;
         const bool on_host = moe_pinned != nullptr;
 
-        auto alloc_host = [&](std::size_t bytes, std::string_view tensor_name) -> cuda::PinnedHost& {
+        auto alloc_host = [&](std::size_t bytes, std::string_view tensor_name,
+                              const cuda::PinnedHost::FirstTouch& touch = {}) -> cuda::PinnedHost& {
             std::string err;
-            auto pinned = cuda::try_pin(bytes, os::host_pin_headroom_bytes(), &err);
+            auto pinned = cuda::try_pin(bytes, os::host_pin_headroom_bytes(), &err, "host_pin_pageable", touch);
             void* dev = pinned ? pinned->device_ptr(&err) : nullptr;
             if (!pinned || dev == nullptr) {
                 char hdr[256];
@@ -1074,6 +1081,21 @@ class Loader {
             }
             moe_pinned->push_back(std::move(*pinned));
             return moe_pinned->back();
+        };
+
+        // Each CPU gets the pages of its own rows; `matrices` of `rows` rows lie one after the other.
+        auto placed = [&](std::size_t payload, int matrices, int rows) -> cuda::PinnedHost::FirstTouch {
+            if (node_rows_ == nullptr) return {};
+            return [this, payload, matrices, rows](std::byte* base, std::size_t bytes) {
+                NodePages pages(*node_rows_);
+                const std::size_t one = payload / static_cast<std::size_t>(matrices);
+                for (int m = 0; m < matrices; ++m) {
+                    pages.add_matrix(static_cast<std::size_t>(m) * one, rows, one / static_cast<std::size_t>(rows));
+                }
+                pages.place(base, bytes);
+                const double share = pages.misplaced(base);
+                misplaced_ = share < 0.0 ? 1.0 : std::max(misplaced_, share);
+            };
         };
 
         auto load_single_3d = [&](const checkpoint::TensorInfo& t, int rows_per_exp, int cols,
@@ -1127,7 +1149,9 @@ class Loader {
             SEPPIA_CHECK(fmt.has_value(),
                          "qwen4 load: unsupported expert format for " + t.name);
             if (on_host) {
-                cuda::PinnedHost& m = alloc_host(t.bytes, t.name);
+                const int halves = is_gate_up ? 2 : 1;
+                cuda::PinnedHost& m =
+                    alloc_host(t.bytes, t.name, placed(t.bytes, num_experts * halves, rows_per_exp / halves));
                 queue_host_slice(t, m.data());
                 out_w = m.device_ptr();
             } else {
@@ -1468,7 +1492,8 @@ class Loader {
             } else {
                 auto alloc_w13 = [&](std::size_t bytes) -> std::byte* {
                     if (on_host) {
-                        cuda::PinnedHost& m = alloc_host(bytes, wg.name + "+" + wu.name);
+                        cuda::PinnedHost& m =
+                            alloc_host(bytes, wg.name + "+" + wu.name, placed(bytes, num_experts * 2, inter));
                         ex.w13 = m.device_ptr();
                         return m.data();
                     }
@@ -1965,6 +1990,8 @@ class Loader {
     std::size_t q8_stage_used_ = 0;
     std::vector<Q8SplitJob> pending_q8_;
     std::vector<S8tcRepackJob> pending_s8tc_;
+    const NodeRows* node_rows_ = nullptr;
+    double misplaced_ = 0.0;
     cuda::DeviceBuffer exl3_stage_;
     std::size_t exl3_stage_used_ = 0;
     std::vector<Exl3RepackJob> pending_exl3_repack_;
@@ -2112,10 +2139,20 @@ void repack_moe_s8tc_layer(weights::Expert& ex, std::vector<cuda::PinnedHost>* m
     }
 }
 
-void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Stream stream) {
+// Missing experts of this layer are computed by the CPUs, if they have a loop for its format.
+bool wants_cpu_experts(const gpu::MemoryPlan& plan, int layer, int experts) noexcept {
+    return plan.resolved_spill_mode == SpillMode::hybrid && plan.has_spilled_experts &&
+           is_layer_spilled(layer_expert_plan_for(plan, layer, experts), experts);
+}
+
+void repack_moe_s8tc_weights(Weights& w, const gpu::MemoryPlan& plan, const kernels::MoeShape& shape, Stream stream) {
+    const int experts = shape.experts, inter = shape.inter, hidden = shape.hidden;
     std::vector<weights::MoeS8tcHostJob> host_jobs;
     host_jobs.reserve(w.layers.size() * 2u);
-    for (LayerWeights& lw : w.layers) {
+    for (std::size_t il = 0; il < w.layers.size(); ++il) {
+        LayerWeights& lw = w.layers[il];
+        // The CPU loops read rows, not the card's tiles.
+        if (wants_cpu_experts(plan, static_cast<int>(il), experts) && can_compute_expert_rows(lw.moe.experts, shape)) continue;
         repack_moe_s8tc_layer(lw.moe.experts, &w.moe_pinned, &host_jobs, experts, inter, hidden,
                               stream);
     }
@@ -2123,7 +2160,7 @@ void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Str
     cuda::sync_setup(stream);
 }
 
-void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model, Stream stream) {
+void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model, const NodeRows& split, Stream stream) {
     const gpu::MemoryPlan& mem_plan = cfg.memory_plan;
     const int experts = model.experts;
     if (mem_plan.resolved_spill_mode == SpillMode::hybrid && mem_plan.has_spilled_experts) {
@@ -2134,6 +2171,7 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
         scfg.is_wddm = os::k_is_windows;
         scfg.use_l2_prefetch = true;
         scfg.use_vmm = cfg.kv_grow;
+        scfg.pool_plan = split_pool_near_card(split, scfg.device_id);
         std::vector<std::size_t> spill_layer_indices;
         int total_spilled_layers = 0;
         const auto e_cnt = static_cast<std::size_t>(experts);
@@ -2144,12 +2182,7 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
             ++total_spilled_layers;
             if (lp.primary_vram_slots <= 0) continue;
             const weights::Expert& ex = w.layers[il].moe.experts;
-            if (ex.w13_format != weights::ExpertFormat::mxfp4 ||
-                ex.w2_format != weights::ExpertFormat::mxfp4 ||
-                ex.w13_layout != weights::ExpertLayout::row_major ||
-                ex.w2_layout != weights::ExpertLayout::row_major) {
-                continue;
-            }
+            if (!can_compute_expert_rows(ex, nn::moe_shape(model, false))) continue;
             const std::size_t w13_tot = pinned_bytes(w.moe_pinned, ex.w13);
             const std::size_t w2_tot = pinned_bytes(w.moe_pinned, ex.w2);
             if (w13_tot == 0 || w2_tot == 0 || (w13_tot % e_cnt) != 0 || (w2_tot % e_cnt) != 0) {
@@ -2355,6 +2388,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     w->resolved_policy.is_embed_host = cfg.policy.is_embed_host;
     w->resolved_policy.dense_fp8_repack = dense_fp8_repack;
 
+    const NodeRows node_rows = NodeRows::even(os::probe_cpu_topology());
     int host_backed_layers = 0;
     for (int il = 0; il < model.num_layers; ++il) {
         if (is_layer_host_backed(layer_expert_plan_for(cfg.memory_plan, il, experts), experts)) {
@@ -2600,6 +2634,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
             layer_expert_plan_for(cfg.memory_plan, il, experts);
         std::vector<cuda::PinnedHost>* host_pool =
             is_layer_host_backed(layer_plan, experts) ? &w->moe_pinned : nullptr;
+        ld.divide_experts(node_rows.parts() > 1 && wants_cpu_experts(cfg.memory_plan, il, experts) ? &node_rows : nullptr);
         if (ld.is_gguf()) {
             lw.moe.router_w = ld.bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden);
             lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden, {}, host_pool);
@@ -2697,8 +2732,16 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         log::info(msg);
     }
     ld.release_scratch();
-    repack_moe_s8tc_weights(*w, experts, moe_inter, hidden, stream);
-    build_caches(*w, cfg, model, stream);
+    if (ld.misplaced_experts() > 0.02) {
+        char msg[224];
+        std::snprintf(msg, sizeof(msg),
+                      "qwen4: up to %.0f %% of a layer's experts may be in the RAM of the wrong CPU, writing will be slower. Free RAM "
+                      "on both CPUs; in a container, run with SYS_NICE",
+                      100.0 * ld.misplaced_experts());
+        log::warn(msg);
+    }
+    repack_moe_s8tc_weights(*w, cfg.memory_plan, nn::moe_shape(model, false), stream);
+    build_caches(*w, cfg, model, node_rows, stream);
     w->heap.trim();
 
     if (model.ple_layer_idx >= 0) {
@@ -2707,6 +2750,9 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     }
 
     w->has_mtp_tensors = native_drafter(bundle, model) == draft::Kind::mtp;
+    if (cfg.drafter_path && !cfg.drafter_path->empty() && !dflash2::is_dflash2_checkpoint(*cfg.drafter_path)) {
+        w->has_mtp_tensors = sidecar_drafter(checkpoint::Bundle(*cfg.drafter_path)) == draft::Kind::mtp;
+    }
     if (!ld.is_gguf() && !w->has_mtp_tensors && ld.exl3_moe_layers() > 0) {
         for (const auto& tensor : bundle.tensors()) {
             const auto& name = tensor.name;
@@ -2842,7 +2888,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                              Stream stream) {
     log::progress("load", "done=0 total=0 label=mtp drafter");
-    checkpoint::Bundle bundle(cfg.model_path, cfg.extra_weights);
+    const bool own_file = cfg.drafter_path && !cfg.drafter_path->empty() && !dflash2::is_dflash2_checkpoint(*cfg.drafter_path);
+    checkpoint::Bundle bundle = own_file ? checkpoint::Bundle(*cfg.drafter_path) : checkpoint::Bundle(cfg.model_path, cfg.extra_weights);
+    if (own_file) {
+        check_mtp_file(bundle, model, *cfg.drafter_path);
+    }
     if (cfg.verify_pack && !bundle.verify_all_packs()) {
         throw std::runtime_error("qwen4 mtp load: Pack v3 SHA-256 verification failed");
     }
@@ -2879,9 +2929,14 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
         const std::string gp = "blk." + std::to_string(mtp_idx) + ".";
         w->enorm = ld.norm_f32(gp + "nextn.enorm.weight", static_cast<std::size_t>(hidden), false);
         w->hnorm = ld.norm_f32(gp + "nextn.hnorm.weight", static_cast<std::size_t>(hc_dim), false);
-        w->eh_proj = ld.dense(gp + "nextn.eh_proj.weight", hidden, 2 * hidden, std::nullopt, true,
-                              false);
-        w->hc_head = load_hc(ld, gp + "nextn.hc_head", "", hc_count, hidden, hc_lowrank, false,
+        if (own_file) {
+            w->fc_embedding = ld.dense(gp + "nextn.fc_embd.weight", hidden, hidden);
+            w->fc_hidden = ld.dense(gp + "nextn.fc_hid.weight", hidden, hidden);
+        } else {
+            w->eh_proj = ld.dense(gp + "nextn.eh_proj.weight", hidden, 2 * hidden, std::nullopt, true,
+                                  false);
+        }
+        w->hc_head = load_hc(ld, own_file ? std::string("output_hc") : gp + "nextn.hc_head", "", hc_count, hidden, hc_lowrank, false,
                              std::nullopt, false);
 
         lw.hc_attn = load_hc(ld, gp + "hc_attn", "", hc_count, hidden, hc_lowrank, true);
@@ -2978,8 +3033,9 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
 
     uint64_t h = 14695981039346656037ULL;
     h = math::fnv1a64(&model, sizeof(model), h);
-    const std::string path_s = os::path_utf8(cfg.model_path);
+    const std::string path_s = os::path_utf8(own_file ? *cfg.drafter_path : cfg.model_path);
     h = math::fnv1a64(path_s, h);
+    if (own_file) h = math::hash_combine(h, qcache::fingerprint(*cfg.drafter_path));
     h = hash_extra_files(h, cfg.extra_weights, mtp_pack_ids);
     h = math::fnv1a64(&mtp_idx, sizeof(mtp_idx), h);
     w->hash = h;

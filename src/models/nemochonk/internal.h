@@ -492,6 +492,7 @@ struct State {
     int32_t* vision_special_tok_dev = nullptr;
     int prefill_scratch_hwm = 0;
     std::atomic<int> prefill_chunk_ceiling{0};
+    bool said_small_pieces = false;
 
     cuda::PinnedHost io_pinned;
     int32_t* host_out_token_pinned = nullptr;

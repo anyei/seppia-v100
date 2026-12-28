@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -606,6 +607,32 @@ void test_vision_encoder_scratch_and_aspect_ratios(const gpu::Facts& facts, Stre
     }
 }
 
+// Time of one layer's attention at the sizes of real pictures.
+void bench_fa(Stream stream) {
+    for (int tokens : {1024, 4096, 9216}) {
+        const int seq_padded = knc::pixtral_vit_attn_fa_seq_padded(tokens);
+        const std::size_t elems = static_cast<std::size_t>(tokens) * 2048;
+        std::vector<uint16_t> x(elems);
+        Rng rng(5);
+        for (auto& e : x) e = f32_to_bf16(0.5f * static_cast<float>(rng.normal()));
+        auto d_x = upload(x, stream);
+        const std::size_t bytes = static_cast<std::size_t>(seq_padded) * 2048 * sizeof(uint16_t);
+        cuda::DeviceBuffer q(bytes), k(bytes), v(bytes), out(bytes);
+        const auto run = [&](int times) {
+            for (int i = 0; i < times; ++i) {
+                knc::pixtral_vit_attn_fa_bf16(d_x.data(), d_x.data(), d_x.data(), out.data(), q.data(), k.data(), v.data(), tokens, seq_padded,
+                                              16, 128, stream);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+        };
+        run(2);
+        const auto t0 = std::chrono::steady_clock::now();
+        run(10);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 10;
+        std::fprintf(stderr, "%d patches: %.2f ms\n", tokens, ms);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -616,6 +643,7 @@ int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_nemochonk_vit_fa", [&] {
         GpuContext gpu;
+        if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench_fa(gpu.stream.get());
         test_fa_predicate_and_padding(gpu.stream.get());
         test_fa_token_boundary_matrix(gpu.stream.get(), fast_mode);
         test_fa_extreme_aspect_ratios(gpu.stream.get());

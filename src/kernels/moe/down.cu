@@ -1,6 +1,7 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/perf.h"
+#include "kernels/moe/slots_kq_sm70.h"
 #include "kernels/moe/down_fast_mma.cuh"
 
 #include <algorithm>
@@ -578,6 +579,7 @@ void down_dispatch(const uint16_t* act_bf16, int m, const int32_t* idx, const fl
             return;
         case DownPath::runtime:
             SEPPIA_CHECK(m <= k_max_m, "moe::down: m > 8 requires nvfp4 workspace scratch");
+            if (detail::down_slots_sm70(act_bf16, m, idx, wts, expert, conv_w, out_f32, policy, shape, stream)) return;
             if (detail::is_accelerated_decode_moe_fmt(expert.w2_format) && conv_w == nullptr) {
                 perf::state().note("moe_down_runtime_fallback",
                                    "accelerated MoE format fell back to runtime decode kernel");

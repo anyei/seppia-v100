@@ -184,6 +184,26 @@ void test_mtp_slot_pool_budget_and_window_invariants() {
     SEPPIA_TEST_EQ(ring_zero.extra_slot_ctx_tokens, 64);
     SEPPIA_TEST_EQ(ring_zero.extra_vram_budget_bytes, std::size_t{0});
 
+    // The pool must hold every slot the ring was sized for, on any budget.
+    constexpr std::size_t k_pending_bytes = std::size_t{4} * 2048u * sizeof(uint16_t);
+    for (std::size_t mib = 1024; mib <= 8192; mib += 37) {
+        const std::size_t usable = mib << 20;
+        const MtpRingSizing ring = plan_mtp_ring_ctx(131072, 16, 16, k_qwen4_page_bytes, usable,
+                                                     std::size_t{32} << 30, 31, k_pending_bytes);
+        const auto pages = static_cast<std::size_t>(ring.extra_slot_ctx_tokens / 16);
+        MtpSlotPoolSpec spec{};
+        spec.slot0_ctx_tokens = ring.slot0_ctx_tokens;
+        spec.extra_slot_ctx_tokens = ring.extra_slot_ctx_tokens;
+        spec.extra_planes = MtpPlaneBytes{
+            .k_bytes = pages * 6000u, .v_bytes = pages * 6000u, .aux_bytes = pages * 288u};
+        spec.pending_h_bytes = k_pending_bytes;
+        spec.extra_vram_budget_bytes = ring.extra_vram_budget_bytes;
+        spec.paged_kv = true;
+        int slots = 0;
+        (void)plan_mtp_slot_caps(spec, 32, usable, slots);
+        SEPPIA_TEST_EQ(slots, 32);
+    }
+
     for (int sid = 0; sid < 8; ++sid) {
         MtpWindow w{};
         w.max_ctx = (sid == 0) ? 8192 : 4096;

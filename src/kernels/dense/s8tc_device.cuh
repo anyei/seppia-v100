@@ -7,6 +7,7 @@
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/q8_emit.cuh"
 #include "kernels/common/quant_blocks.cuh"
+#include "kernels/common/sm70_s8.cuh"
 #include "kernels/dense/s8tc_tiles.cuh"
 
 #include <cuda_bf16.h>
@@ -425,6 +426,7 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
         dp4a_q8_tile_step_m1(rt, q8_qs, q8_ds, blk, gth, acc[0][0], acc[0][2]);
         return;
     }
+    constexpr bool k_own_words = SEPPIA_SM70_SHIMS && IsM1;
     uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
     float dw0 = 0.0f, dm0 = 0.0f, dw1 = 0.0f, dm1 = 0.0f;
     unpack_raw_tile<Fmt>(rt, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
@@ -441,7 +443,7 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
             (void)loc_m;
             (void)m_base;
             (void)ds1;
-            if (gid == 0) {
+            if (gid == 0 || k_own_words) {
                 const std::size_t qoff = static_cast<std::size_t>(blk) * 8u;
                 b0 = static_cast<uint32_t>(
                     pdl_ldg_dep_i32(q8_qs + qoff + static_cast<std::size_t>(gth)));
@@ -479,11 +481,18 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
 
         if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
             int32_t s[4] = {0, 0, 0, 0};
-            const uint32_t a_lo[4] = {a0, a1, 0u, 0u};
-            mma_m16n8k32_s8(s, a_lo, b0, 0u);
             int32_t h[4] = {0, 0, 0, 0};
-            const uint32_t a_hi[4] = {0u, 0u, a2, a3};
-            mma_m16n8k32_s8(h, a_hi, 0u, b1);
+            if constexpr (k_own_words) {
+#if SEPPIA_SM70_SHIMS
+                sm70::s8_one_column<1>(s, a0, a1, a2, a3, b0, b1);
+                sm70::s8_one_column<2>(h, a0, a1, a2, a3, b0, b1);
+#endif
+            } else {
+                const uint32_t a_lo[4] = {a0, a1, 0u, 0u};
+                mma_m16n8k32_s8(s, a_lo, b0, 0u);
+                const uint32_t a_hi[4] = {0u, 0u, a2, a3};
+                mma_m16n8k32_s8(h, a_hi, 0u, b1);
+            }
             acc[bt][0] = fmaf(ds0.x, fmaf(dw0, static_cast<float>(s[0]), dm0 * static_cast<float>(h[0])), acc[bt][0]);
             acc[bt][2] = fmaf(ds0.x, fmaf(dw1, static_cast<float>(s[2]), dm1 * static_cast<float>(h[2])), acc[bt][2]);
             if constexpr (!IsM1) {
@@ -492,8 +501,14 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
             }
         } else {
             int32_t s[4] = {0, 0, 0, 0};
-            const uint32_t af[4] = {a0, a1, a2, a3};
-            mma_m16n8k32_s8(s, af, b0, b1);
+            if constexpr (k_own_words) {
+#if SEPPIA_SM70_SHIMS
+                sm70::s8_one_column<3>(s, a0, a1, a2, a3, b0, b1);
+#endif
+            } else {
+                const uint32_t af[4] = {a0, a1, a2, a3};
+                mma_m16n8k32_s8(s, af, b0, b1);
+            }
             if constexpr (Fmt == weights::DenseFormat::q4_k || Fmt == weights::DenseFormat::q5_k) {
                 acc[bt][0] = fmaf(dw0 * ds0.x, static_cast<float>(s[0]), fmaf(-dm0, ds0.y, acc[bt][0]));
                 acc[bt][2] = fmaf(dw1 * ds0.x, static_cast<float>(s[2]), fmaf(-dm1, ds0.y, acc[bt][2]));

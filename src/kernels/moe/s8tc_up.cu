@@ -2,6 +2,7 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "kernels/moe/s8tc_device.cuh"
+#include "kernels/moe/up_kq_sm70.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -136,7 +137,7 @@ moe_up_s8tc_m1_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
     const int sb_end = (wid_k == 0) ? sb_mid : n_sb;
 
     auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
-        if (gid == 0) {
+        if (gid == 0 || SEPPIA_SM70_SHIMS) {
             const std::size_t off = static_cast<std::size_t>(blk) * 8u;
             b0 = q_qs[off + gth];
             b1 = q_qs[off + 4 + gth];
@@ -299,6 +300,26 @@ __device__ __forceinline__ void moe_up_run_sb(const uint8_t* __restrict__ w_stri
     static_assert(k_max_decode_m <= 8);
     const int t0 = 2 * gth;
     const int n_x_q = n_x_blks * 8;
+#if SEPPIA_SM70_SHIMS
+    if constexpr (BT == 1 && (k_fmt == ExpertFormat::iq4_xs || k_fmt == ExpertFormat::q4_k)) {
+        if (m_chunk == 1) {
+            const int off_q = s_tok[0] * n_x_q + gth;
+            const int off_d = s_tok[0] * n_x_blks;
+            auto load_one_b = [&](int, int xb, uint32_t& b0, uint32_t& b1) {
+                b0 = x_qs[off_q + xb * 8];
+                b1 = x_qs[off_q + xb * 8 + 4];
+            };
+            auto load_one_ds = [&](int, int xb, float2& xd0, float2&) { xd0 = x_ds[off_d + xb]; };
+#pragma unroll 1
+            for (int sb = sb_begin; sb < sb_end; ++sb) {
+                s8tc_mma_tile_sb_bt<k_fmt, true, 1, E>(
+                    w_strip + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_one_b,
+                    load_one_ds, acc);
+            }
+            return;
+        }
+    }
+#endif
     if constexpr (k_precompute_off) {
         static_assert(BT == 1);
         const int off_g0 = (gid < m_chunk) ? (s_tok[gid] * n_x_q + gth) : -1;
@@ -1111,6 +1132,7 @@ void up_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
         const int32_t* idx_c = idx + slot_off;
         uint16_t* out_c = out_bf16 + slot_off * shape.inter;
         const float2* dg_c = delta_gu != nullptr ? (delta_gu + slot_off * shape.inter) : nullptr;
+        if (up_kq_sm70(x_c, mc, idx_c, expert, out_c, policy, shape, dg_c, stream)) continue;
         dispatch_moe_s8tc_fmt(expert.w13_format, [&](auto fmt_tag) {
             launch_up_s8tc_fmt<std::decay_t<decltype(fmt_tag)>::value>(
                 x_c, mc, idx_c, w, expert.w13_factor, split, shape.softcap_act,

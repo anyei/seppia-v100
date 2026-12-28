@@ -14,6 +14,18 @@
 
 namespace seppia::models::deepseek {
 
+// With experts on the CPUs a layer of a long prompt runs in two halves: attention for all pieces of the span, the experts
+// of the whole span (SpillMoe::run_span), then the rest for all pieces. What the second half needs of a piece's tokens:
+struct SpanRows {
+    __nv_bfloat16* norm_in = nullptr;  // the experts' input
+    float* post_mix = nullptr;
+    float* comb_mix = nullptr;
+    int32_t* ids = nullptr;
+    float* wts = nullptr;
+    __nv_bfloat16* moe_out = nullptr;
+};
+enum class LayerHalf : uint8_t { both, attention, rest };
+
 struct ForwardArgs {
     int tokens = 0;
     int pos_base = 0;
@@ -24,6 +36,8 @@ struct ForwardArgs {
     bool use_preuploaded_engram = false;
     bool record_verify_history = false;
     bool skip_ffn = false;
+    LayerHalf half = LayerHalf::both;  // halves: one layer, carry_x_dev holds the streams between them
+    SpanRows span{};
     const int32_t* pos_dev = nullptr;
     const int64_t* pos_i64_dev = nullptr;
     const int32_t* tok_dev = nullptr;
@@ -36,6 +50,7 @@ struct ForwardArgs {
     int ext_l20_block_mask_stride = 0;
     std::span<const int32_t> host_tokens{};
     std::span<const int32_t> prev_tokens{};
+    EngramReader* engram_reader = nullptr;  // rows of host_tokens read ahead, by chunk_prompt_offset
     bool record_taps = false;
     bool compute_logits = true;
     bool allow_prompt_skip = false;

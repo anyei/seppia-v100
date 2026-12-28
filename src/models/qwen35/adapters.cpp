@@ -103,13 +103,22 @@ std::optional<lora::Alias> resolve_lora_alias(const void* ctx, std::string_view 
             return lora::Alias{target("ssm_out.weight", "linear_attn.out_proj.weight"), 0, false};
         }
     }
+    if (part == "ffn_gate" || part == "mlp.gate_proj") {
+        return lora::Alias{gp + "ffn_gate.weight", 0, false};
+    }
     if (part == "ffn_gate_shexp" || part == "mlp.shared_expert.gate_proj") {
         return lora::Alias{target("ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight"), 0,
                            false};
     }
+    if (part == "ffn_up" || part == "mlp.up_proj") {
+        return lora::Alias{gp + "ffn_up.weight", 0, false};
+    }
     if (part == "ffn_up_shexp" || part == "mlp.shared_expert.up_proj") {
         return lora::Alias{target("ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight"), 0,
                            false};
+    }
+    if (part == "ffn_down" || part == "mlp.down_proj") {
+        return lora::Alias{gp + "ffn_down.weight", 0, false};
     }
     if (part == "ffn_down_shexp" || part == "mlp.shared_expert.down_proj") {
         return lora::Alias{target("ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight"), 0,
@@ -173,7 +182,11 @@ std::vector<lora::Linear> collect_dense_linears(const LoraAliasCtx& m, const Mod
             add(hp + "linear_attn.in_proj_a.weight", m.gdn_v_heads, hidden);
             add(hp + "linear_attn.out_proj.weight", hidden, gdn_val_dim);
         }
-        if (m.is_gguf) {
+        if (has_dense_ffn(model)) {
+            add(gp + "ffn_gate.weight", model.inter_size, hidden);
+            add(gp + "ffn_up.weight", model.inter_size, hidden);
+            add(gp + "ffn_down.weight", hidden, model.inter_size);
+        } else if (m.is_gguf) {
             add(gp + "ffn_gate_shexp.weight", sh_inter, hidden);
             add(gp + "ffn_up_shexp.weight", sh_inter, hidden);
             add(gp + "ffn_down_shexp.weight", hidden, sh_inter);

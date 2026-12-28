@@ -1,7 +1,10 @@
 #include "gguf_writer.h"
 #include "l0_common.h"
+#include "l0_quant_helpers.h"
 
+#include "core/arena.h"
 #include "core/cuda_check.h"
+#include "models/common/registry.h"
 #include "models/qwen35/internal.h"
 #include "models/qwen35/mtp.h"
 #include "seppia/gpu.h"
@@ -18,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -52,31 +56,52 @@ ModelConfig make_tiny_qwen35_config() {
     return m;
 }
 
-void write_tiny_qwen35_mtp_gguf(const std::filesystem::path& path, const ModelConfig& m) {
+// The shape of the 27B in small: 6 queries per key head, 3 value heads per key head, plain feed-forward layers.
+ModelConfig make_tiny_dense_qwen35_config() {
+    ModelConfig m = make_tiny_qwen35_config();
+    m.q_heads = 12;
+    m.gdn_v_heads = 6;
+    m.experts = 0;
+    m.top_k = 0;
+    m.inter_size = 1024;
+    m.shared_inter_size = 0;
+    return m;
+}
+
+using Payloads = std::map<std::string, std::vector<std::byte>>;
+
+void write_tiny_qwen35_mtp_gguf(const std::filesystem::path& path, const ModelConfig& m,
+                                Payloads* payloads = nullptr) {
     test::GgufWriter w;
-    w.header(0, 22);
-    w.kv_str("general.architecture", "qwen35moe");
-    w.kv_u32("qwen35moe.embedding_length", static_cast<uint32_t>(m.hidden));
-    w.kv_u32("qwen35moe.block_count", static_cast<uint32_t>(m.num_layers + 1));
-    w.kv_u32("qwen35moe.attention.head_count", static_cast<uint32_t>(m.q_heads));
-    w.kv_u32("qwen35moe.attention.head_count_kv", static_cast<uint32_t>(m.kv_heads));
-    w.kv_u32("qwen35moe.attention.key_length", static_cast<uint32_t>(m.head_dim));
-    w.kv_u32("qwen35moe.expert_feed_forward_length", static_cast<uint32_t>(m.inter_size));
-    w.kv_u32("qwen35moe.expert_shared_feed_forward_length",
-             static_cast<uint32_t>(m.shared_inter_size));
-    w.kv_u32("qwen35moe.expert_count", static_cast<uint32_t>(m.experts));
-    w.kv_u32("qwen35moe.expert_used_count", static_cast<uint32_t>(m.top_k));
-    w.kv_u32("qwen35moe.vocab_size", static_cast<uint32_t>(m.vocab_size));
-    w.kv_u32("qwen35moe.rope.dimension_count", static_cast<uint32_t>(m.rotary_dim));
-    w.kv_f32("qwen35moe.rope.freq_base", m.rope_theta);
-    w.kv_f32("qwen35moe.attention.layer_norm_rms_epsilon", m.rms_norm_eps);
-    w.kv_u32("qwen35moe.full_attention_interval", static_cast<uint32_t>(m.full_attn_interval));
-    w.kv_u32("qwen35moe.ssm.group_count", static_cast<uint32_t>(m.gdn_k_heads));
-    w.kv_u32("qwen35moe.ssm.time_step_rank", static_cast<uint32_t>(m.gdn_v_heads));
-    w.kv_u32("qwen35moe.ssm.state_size", static_cast<uint32_t>(m.gdn_head_dim));
-    w.kv_u32("qwen35moe.ssm.conv_kernel", static_cast<uint32_t>(m.gdn_conv_k));
-    w.kv_u32("qwen35moe.nextn_predict_layers", 1u);
-    w.kv_u32("qwen35moe.context_length", 4096u);
+    const bool is_dense = m.experts == 0;
+    w.header(0, is_dense ? 19 : 22);
+    const std::string arch = is_dense ? "qwen35" : "qwen35moe";
+    w.kv_str("general.architecture", arch);
+    w.kv_u32(arch + ".embedding_length", static_cast<uint32_t>(m.hidden));
+    w.kv_u32(arch + ".block_count", static_cast<uint32_t>(m.num_layers + 1));
+    w.kv_u32(arch + ".attention.head_count", static_cast<uint32_t>(m.q_heads));
+    w.kv_u32(arch + ".attention.head_count_kv", static_cast<uint32_t>(m.kv_heads));
+    w.kv_u32(arch + ".attention.key_length", static_cast<uint32_t>(m.head_dim));
+    if (is_dense) {
+        w.kv_u32(arch + ".feed_forward_length", static_cast<uint32_t>(m.inter_size));
+    } else {
+        w.kv_u32(arch + ".expert_feed_forward_length", static_cast<uint32_t>(m.inter_size));
+        w.kv_u32(arch + ".expert_shared_feed_forward_length",
+                 static_cast<uint32_t>(m.shared_inter_size));
+        w.kv_u32(arch + ".expert_count", static_cast<uint32_t>(m.experts));
+        w.kv_u32(arch + ".expert_used_count", static_cast<uint32_t>(m.top_k));
+    }
+    w.kv_u32(arch + ".vocab_size", static_cast<uint32_t>(m.vocab_size));
+    w.kv_u32(arch + ".rope.dimension_count", static_cast<uint32_t>(m.rotary_dim));
+    w.kv_f32(arch + ".rope.freq_base", m.rope_theta);
+    w.kv_f32(arch + ".attention.layer_norm_rms_epsilon", m.rms_norm_eps);
+    w.kv_u32(arch + ".full_attention_interval", static_cast<uint32_t>(m.full_attn_interval));
+    w.kv_u32(arch + ".ssm.group_count", static_cast<uint32_t>(m.gdn_k_heads));
+    w.kv_u32(arch + ".ssm.time_step_rank", static_cast<uint32_t>(m.gdn_v_heads));
+    w.kv_u32(arch + ".ssm.state_size", static_cast<uint32_t>(m.gdn_head_dim));
+    w.kv_u32(arch + ".ssm.conv_kernel", static_cast<uint32_t>(m.gdn_conv_k));
+    w.kv_u32(arch + ".nextn_predict_layers", 1u);
+    w.kv_u32(arch + ".context_length", 4096u);
     w.kv_u32("tokenizer.ggml.eos_token_id", 2u);
 
     uint64_t seed = 0x3517CC1B727220A9ULL;
@@ -100,6 +125,18 @@ void write_tiny_qwen35_mtp_gguf(const std::filesystem::path& path, const ModelCo
     w.add_det_bf16_tensor("output.weight", {H, V}, seed, 0.15f);
 
     auto add_moe = [&](const std::string& gp) {
+        if (is_dense) {
+            // Layer 0 has one format, layer 1 two (two launches instead of one), the MTP layer none.
+            const bool q8 = gp != "blk.2.";
+            const auto add = [&](const char* name, uint64_t in, uint64_t out, bool as_q8) {
+                if (as_q8) w.add_det_q8_0_tensor(gp + name, {in, out}, seed, 0.3f);
+                else w.add_det_bf16_tensor(gp + name, {in, out}, seed, 0.08f);
+            };
+            add("ffn_gate.weight", H, MI, q8);
+            add("ffn_up.weight", H, MI, gp == "blk.0.");
+            add("ffn_down.weight", MI, H, q8);
+            return;
+        }
         w.add_det_bf16_tensor(gp + "ffn_gate_inp.weight", {H, E}, seed, 0.08f);
         w.add_det_bf16_tensor(gp + "ffn_gate_exps.weight", {H, MI, E}, seed, 0.04f);
         w.add_det_bf16_tensor(gp + "ffn_up_exps.weight", {H, MI, E}, seed, 0.04f);
@@ -149,8 +186,166 @@ void write_tiny_qwen35_mtp_gguf(const std::filesystem::path& path, const ModelCo
         add_full(2);
     }
 
+    if (payloads != nullptr) {
+        for (const auto& t : w.tensors) (*payloads)[t.name] = t.payload;
+    }
     w.emit_tensors(32);
     w.write_to(path);
+}
+
+std::vector<double> matrix_values(const std::vector<std::byte>& raw, std::size_t n) {
+    std::vector<double> v(n);
+    if (raw.size() == n * 2) {
+        for (std::size_t i = 0; i < n; ++i) {
+            uint16_t bits;
+            std::memcpy(&bits, raw.data() + 2 * i, 2);
+            v[i] = bf16_to_f32(bits);
+        }
+        return v;
+    }
+    SEPPIA_TEST_EQ(raw.size(), n / 32 * 34);
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::byte* block = raw.data() + i / 32 * 34;
+        uint16_t scale;
+        std::memcpy(&scale, block, 2);
+        v[i] = static_cast<double>(f16_to_f32(scale)) * static_cast<int8_t>(block[2 + i % 32]);
+    }
+    return v;
+}
+
+// Every layer of the dense model against an fp64 reference, and each token against itself alone: up to 32 rows the bits must agree.
+void test_dense_ffn(const GpuContext& ctx) {
+    const ModelConfig m = make_tiny_dense_qwen35_config();
+    test::TempDir tmp("seppia_l0_qwen35_dense_ffn");
+    const std::filesystem::path path = tmp.child("tiny_qwen35_dense.gguf");
+    Payloads payloads;
+    write_tiny_qwen35_mtp_gguf(path, m, &payloads);
+
+    const models::DetectedModel det = models::detect_model(path);
+    SEPPIA_TEST_CHECK(det.family == models::ArchFamily::qwen35);
+    SEPPIA_TEST_EQ(det.config.experts, 0);
+    SEPPIA_TEST_EQ(det.config.top_k, 0);
+    SEPPIA_TEST_EQ(det.config.inter_size, m.inter_size);
+    SEPPIA_TEST_EQ(det.config.num_layers, m.num_layers);
+
+    models::RuntimeConfig rcfg{};
+    rcfg.model_path = path;
+    rcfg.model = m;
+    rcfg.facts = ctx.facts;
+    rcfg.profile.precision.dense = weights::DenseFormat::bf16;
+    rcfg.profile.precision.kv = kv::Format::bf16;
+    rcfg.profile.precision.paths = ctx.paths;
+    rcfg.profile.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 256};
+    rcfg.profile.prefill_chunk_tokens = 64;
+    rcfg.use_pruned_unembed = false;
+    q35::Qwen35Runtime rt(rcfg, edit::Plan{});
+
+    constexpr int k_rows = 128;
+    const auto hidden = static_cast<std::size_t>(m.hidden), inter = static_cast<std::size_t>(m.inter_size);
+    std::vector<uint16_t> x(k_rows * hidden), zero(k_rows * hidden, 0);
+    uint64_t seed = 77;
+    for (uint16_t& v : x) v = f32_to_bf16(test::GgufWriter::det_unit_f32(seed));
+    DeviceArray<uint16_t> d_x(x);
+
+    const auto check = [&](const std::string& name, const q35::MoeWeights& mw, const float* norm,
+                           const std::vector<double>& gate, const std::vector<double>& up, const std::vector<double>& down) {
+        const auto run = [&](int row0, int rows, std::vector<uint16_t>& h_out, std::vector<uint16_t>& norm_out) {
+            const auto elems = static_cast<std::size_t>(rows) * hidden;
+            DeviceArray<uint16_t> d_h(std::vector<uint16_t>(elems, 0)), d_norm(std::vector<uint16_t>(elems, 0));
+            const nn::Tensor<const __nv_bfloat16> tx{
+                reinterpret_cast<const __nv_bfloat16*>(d_x.get()) + static_cast<std::size_t>(row0) * hidden, rows, m.hidden};
+            const nn::Tensor<__nv_bfloat16> th{reinterpret_cast<__nv_bfloat16*>(d_h.get()), rows, m.hidden};
+            const nn::Tensor<__nv_bfloat16> tn{reinterpret_cast<__nv_bfloat16*>(d_norm.get()), rows, m.hidden};
+            bool q8 = false;
+            nn::Ctx measure = nn::Ctx::measure();
+            rt.run_moe_block(measure, mw, tx, th, norm, tn, false, nullptr, false, false, q8);
+            cuda::Arena arena(measure.total_bytes() + 256);
+            nn::Ctx c = nn::Ctx::over(arena.data(), arena.capacity_bytes(), rt.stream());
+            rt.run_moe_block(c, mw, tx, th, norm, tn, false, nullptr, false, false, q8);
+            CUDA_CHECK(cudaStreamSynchronize(rt.stream()));
+            h_out.resize(elems);
+            norm_out.resize(elems);
+            CUDA_CHECK(cudaMemcpy(h_out.data(), d_h.get(), elems * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(norm_out.data(), d_norm.get(), elems * 2, cudaMemcpyDeviceToHost));
+        };
+
+        std::vector<uint16_t> alone_h, alone_n, h, n;
+        for (int row = 0; row < k_rows; ++row) {
+            run(row, 1, h, n);
+            alone_h.insert(alone_h.end(), h.begin(), h.end());
+            alone_n.insert(alone_n.end(), n.begin(), n.end());
+        }
+        const auto rel_error = [&](const std::vector<uint16_t>& got, int rows) {
+            double err = 0.0, ref = 0.0;
+            for (int row = 0; row < rows; ++row) {
+                const uint16_t* xr = x.data() + static_cast<std::size_t>(row) * hidden;
+                std::vector<double> act(inter);
+                for (std::size_t i = 0; i < inter; ++i) {
+                    double g = 0.0, u = 0.0;
+                    for (std::size_t j = 0; j < hidden; ++j) {
+                        g += gate[i * hidden + j] * bf16_to_f32(xr[j]);
+                        u += up[i * hidden + j] * bf16_to_f32(xr[j]);
+                    }
+                    act[i] = g / (1.0 + std::exp(-g)) * u;
+                }
+                for (std::size_t i = 0; i < hidden; ++i) {
+                    double y = 0.0;
+                    for (std::size_t j = 0; j < inter; ++j) y += down[i * inter + j] * act[j];
+                    const double d = y - bf16_to_f32(got[static_cast<std::size_t>(row) * hidden + i]);
+                    err += d * d;
+                    ref += y * y;
+                }
+            }
+            return std::sqrt(err / ref);
+        };
+        const double alone_err = rel_error(alone_h, 16);
+        std::printf("dense ffn %s: one row, relative error %.4f\n", name.c_str(), alone_err);
+        SEPPIA_TEST_CHECK(alone_err < 0.02);
+        for (const int rows : {2, 7, 8, 9, 32, 33, 128}) {
+            run(0, rows, h, n);
+            std::size_t diff = 0;
+            for (std::size_t i = 0; i < h.size(); ++i) diff += h[i] != alone_h[i] || n[i] != alone_n[i];
+            const double err = rel_error(h, std::min(rows, 16));
+            std::printf("dense ffn %s: %d rows, %zu values differ from one row, relative error %.4f\n", name.c_str(), rows, diff, err);
+            SEPPIA_TEST_CHECK(err < 0.02);
+            if (rows <= kernels::dense::k_max_batch_decode_m) SEPPIA_TEST_EQ(diff, std::size_t{0});
+        }
+    };
+
+    for (int il = 0; il < m.num_layers; ++il) {
+        const float* norm = il + 1 < m.num_layers ? rt.weights().layers[1].input_norm : rt.weights().final_norm;
+        const std::string gp = "blk." + std::to_string(il) + ".";
+        const auto gate = matrix_values(payloads.at(gp + "ffn_gate.weight"), hidden * inter);
+        const auto up = matrix_values(payloads.at(gp + "ffn_up.weight"), hidden * inter);
+        const auto down = matrix_values(payloads.at(gp + "ffn_down.weight"), hidden * inter);
+        check("layer " + std::to_string(il), rt.weights().layers[static_cast<std::size_t>(il)].moe, norm, gate, up, down);
+    }
+
+    // Real files mix formats: gate and up apart, a down that needs the sums of the 8-bit activations, one that does not.
+    using F = weights::DenseFormat;
+    Rng rng(4711);
+    for (const auto& [fg, fu, fd] : {std::array{F::q4_k, F::q5_k, F::q5_k}, std::array{F::iq4_nl, F::q5_k, F::q4_k},
+                                     std::array{F::q4_k, F::iq4_xs, F::q6_k}, std::array{F::q3_k, F::iq3_s, F::iq4_nl},
+                                     std::array{F::q4_k, F::q4_k, F::q4_k}, std::array{F::iq4_nl, F::iq4_nl, F::iq4_xs}}) {
+        const DenseMat g = make_dense(rng, m.inter_size, m.hidden, fg, 0.04), u = make_dense(rng, m.inter_size, m.hidden, fu, 0.04),
+                       d = make_dense(rng, m.hidden, m.inter_size, fd, 0.04);
+        std::array<DeviceArray<uint8_t>, 3> bufs{DeviceArray<uint8_t>(1), DeviceArray<uint8_t>(1), DeviceArray<uint8_t>(1)};
+        q35::MoeWeights mw{};
+        const std::array<std::pair<const DenseMat*, weights::Dense*>, 3> mats{
+            {{&g, &mw.shared_gate}, {&u, &mw.shared_up}, {&d, &mw.shared_down}}};
+        for (std::size_t i = 0; i < mats.size(); ++i) {
+            weights::Dense w = mats[i].first->desc();
+            bufs[i] = DeviceArray<uint8_t>(kernels::dense::s8tc_matrix_bytes(w.format, w.rows, w.cols));
+            kernels::dense::repack_to_s8tc(w.data, w.format, w.rows, w.cols, bufs[i].get(), rt.stream());
+            w.data = bufs[i].get();
+            w.scales = nullptr;
+            w.layout = weights::DenseLayout::s8tc_16x32;
+            *mats[i].second = w;
+        }
+        const auto n = [](F f) { return std::string(weights::name_of(f)); };
+        check(n(fg) + "/" + n(fu) + "/" + n(fd), mw, rt.weights().final_norm, g.ref_vals, u.ref_vals, d.ref_vals);
+    }
+    std::printf("PASS qwen35 dense feed-forward\n");
 }
 
 void test_step_graph_key_distinctness() {
@@ -472,10 +667,9 @@ class MockDenseTreeDrafter final : public draft::Drafter {
     cuda::DeviceBuffer dev_tree_;
 };
 
-void test_qwen35_dense_head_tree_verify(const GpuContext& ctx) {
+void test_qwen35_dense_head_tree_verify(const GpuContext& ctx, const ModelConfig& m) {
     test::TempDir tmp("seppia_l0_qwen35_dense_tree");
     const std::filesystem::path gguf_path = tmp.child("tiny_qwen35_dense_tree.gguf");
-    const ModelConfig m = make_tiny_qwen35_config();
     write_tiny_qwen35_mtp_gguf(gguf_path, m);
 
     models::RuntimeConfig rcfg{};
@@ -621,8 +815,7 @@ void test_qwen35_dense_head_tree_verify(const GpuContext& ctx) {
                 stats.accepted_tokens);
 }
 
-void test_qwen35_runtime_pack_pages_and_mtp_batch(const GpuContext& ctx) {
-    const ModelConfig m = make_tiny_qwen35_config();
+void test_qwen35_runtime_pack_pages_and_mtp_batch(const GpuContext& ctx, const ModelConfig& m) {
     test::TempDir tmp("seppia_l0_qwen35_state_mtp");
     const std::filesystem::path gguf_path = tmp.child("tiny_qwen35_mtp.gguf");
     write_tiny_qwen35_mtp_gguf(gguf_path, m);
@@ -787,8 +980,11 @@ int main() {
     return seppia::test::run("qwen35_state_and_mtp_batch", [] {
         GpuContext ctx;
         test_step_graph_key_distinctness();
-        test_qwen35_dense_head_tree_verify(ctx);
-        test_qwen35_runtime_pack_pages_and_mtp_batch(ctx);
+        test_dense_ffn(ctx);
+        for (const ModelConfig& m : {make_tiny_qwen35_config(), make_tiny_dense_qwen35_config()}) {
+            test_qwen35_dense_head_tree_verify(ctx, m);
+            test_qwen35_runtime_pack_pages_and_mtp_batch(ctx, m);
+        }
         test_r6b_qwen35_unpaged_vmm_sealed_and_vision_failfast(ctx);
         ctx.sync();
     });

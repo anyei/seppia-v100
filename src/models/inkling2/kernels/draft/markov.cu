@@ -21,9 +21,13 @@ static_assert(k_candidates == 1024 && k_topk_slices == 32);
 static_assert(k_pre_chunks % 32 == 0);
 
 __device__ __forceinline__ float tanh_approx(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     float y;
     asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
+#else
+    return tanhf(x);
+#endif
 }
 
 __device__ __forceinline__ float unpack_argmax_score(uint64_t packed) {

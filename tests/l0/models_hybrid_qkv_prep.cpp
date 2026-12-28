@@ -799,6 +799,64 @@ void test_compact_rows_u16_bounds_and_parity(const GpuContext& ctx) {
     std::printf("PASS compact_rows_u16_bounds_and_parity\n");
 }
 
+// h += scale * block (+ direction), then the normed row and its 8-bit form, for more columns than one thread block had room for.
+void test_post_combine_wide(const GpuContext& ctx, Rng& rng) {
+    constexpr int k_m = 5;
+    constexpr float k_eps = 1e-6f;
+    for (const int hidden : {2048, 2304, 5120, 8192}) {
+        for (const int mode : {0, 1, 2, 3}) {  // 1: scale and direction, 2: no norm, 3: one token of the batch alone
+            const auto h0 = randn_bf16(rng, sz(k_m, hidden), 2.0), blk = randn_bf16(rng, sz(k_m, hidden), 1.0);
+            const auto w = randn_bf16(rng, sz(hidden), 1.0), dir = randn_bf16(rng, sz(hidden), 0.5), inj = randn_bf16(rng, sz(k_m), 1.0);
+            DeviceArray<uint16_t> d_h(to_bf16(h0)), d_blk(to_bf16(blk)), d_n(sz(k_m, hidden));
+            DeviceArray<float> d_w(w), d_dir(dir), d_inj(inj), d_ds(sz(k_m, hidden / 16));
+            DeviceArray<int32_t> d_qs(sz(k_m, hidden / 4));
+            const int first = mode == 3 ? 3 : 0, m = mode == 3 ? 1 : k_m;
+            const auto bf = [](uint16_t* p) { return reinterpret_cast<__nv_bfloat16*>(p); };
+            const bool q8 = hops::hc_post_combine(bf(d_h.get() + sz(first, hidden)), nullptr, bf(d_blk.get() + sz(first, hidden)), nullptr, nullptr,
+                                                  mode == 1 ? d_inj.get() : nullptr, mode == 2 ? nullptr : d_w.get(),
+                                                  mode == 2 ? nullptr : bf(d_n.get()), m, hidden, 1, k_eps, ctx.stream.get(), d_qs.get(),
+                                                  d_ds.get(), mode == 1 ? d_dir.get() : nullptr);
+            ctx.sync();
+            SEPPIA_TEST_EQ(q8, mode != 2);
+            const auto got_h = d_h.download(), got_n = d_n.download();
+            const auto qs = d_qs.download();
+            const auto ds = d_ds.download();
+            for (int t = 0; t < m; ++t) {
+                const std::size_t in = sz(first + t, hidden), out = sz(t, hidden);
+                double ss = 0.0;
+                std::vector<float> v(sz(hidden));
+                for (std::size_t i = 0; i < v.size(); ++i) {
+                    const float f = std::fmaf(mode == 1 ? inj[sz(t)] : 1.0f, blk[in + i], h0[in + i]) + (mode == 1 ? dir[i] : 0.0f);
+                    SEPPIA_TEST_EQ(got_h[in + i], seppia::f32_to_bf16(f));
+                    v[i] = seppia::bf16_to_f32(got_h[in + i]);
+                    ss += static_cast<double>(v[i]) * v[i];
+                }
+                if (mode == 2) continue;
+                const double inv = 1.0 / std::sqrt(ss / hidden + k_eps);
+                for (std::size_t b = 0; b < v.size() / 32; ++b) {
+                    float top = 0.0f;
+                    for (std::size_t i = b * 32; i < b * 32 + 32; ++i) {
+                        const float n = seppia::bf16_to_f32(got_n[out + i]);
+                        SEPPIA_TEST_CHECK(std::fabs(n - v[i] * inv * w[i]) <= 0.0042 * std::fabs(v[i] * inv * w[i]) + 1e-30);
+                        top = std::max(top, std::fabs(n));
+                    }
+                    int sum = 0;
+                    for (std::size_t i = b * 32; i < b * 32 + 32; ++i) {
+                        const int q = static_cast<int>(std::nearbyint(seppia::bf16_to_f32(got_n[out + i]) * (127.0f / top)));
+                        SEPPIA_TEST_EQ(static_cast<int>(reinterpret_cast<const int8_t*>(qs.data())[out + i]), q);
+                        sum += q;
+                    }
+                    const std::size_t at = out / 32 + b;
+                    const float d = top * (1.0f / 127.0f);
+                    SEPPIA_TEST_EQ(ds[at * 2], d);
+                    SEPPIA_TEST_EQ(ds[at * 2 + 1], d * static_cast<float>(sum));
+                }
+            }
+        }
+    }
+    std::printf("PASS post_combine_wide\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -817,5 +875,6 @@ int main(int argc, char** argv) {
         test_negative_block_table_sentinel(ctx, rng);
         test_qsa_qkv_prep_solo_vs_slots_bit_exact(ctx, rng);
         test_compact_rows_u16_bounds_and_parity(ctx);
+        test_post_combine_wide(ctx, rng);
     });
 }

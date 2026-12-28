@@ -1355,7 +1355,11 @@ void test_qwen4_mtp_window_and_batch_keys() {
     q8_split.format = weights::DenseFormat::q8_0;
     q8_split.layout = weights::DenseLayout::row_major;
     SEPPIA_TEST_CHECK(kernels::supports_q8_tc_gemm_shape(q8_split, sm86));
-    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_split, sm75));
+    // sm_70 and sm_75 run it with the sm70.cuh replacements.
+    SEPPIA_TEST_CHECK(kernels::supports_q8_tc_gemm_shape(q8_split, sm75));
+    gpu::Facts sm60{};
+    sm60.cc_major = 6;
+    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_split, sm60));
 
     weights::Dense q8_raw = q8_split;
     q8_raw.scales = nullptr;

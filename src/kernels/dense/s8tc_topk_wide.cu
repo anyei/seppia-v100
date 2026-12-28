@@ -1,4 +1,5 @@
 #include "kernels/dense/s8tc_device.cuh"
+#include "kernels/dense/s8tc_sm70.h"
 
 #include "core/check.h"
 #include "core/cuda_check.h"
@@ -656,7 +657,8 @@ void s8tc_q6k_topk(const void* x_bf16, int m, const weights::Dense& w, int valid
     const int nblocks = w.cols >> 5;
     const int sms = facts.sms;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
-    const bool use_wide = (m > 8);
+    // On the V100 one arithmetic serves any m and top_k, so that the order does not depend on the batch or on who asks.
+    const bool use_wide = m > 8 && !detail::s8tc_sm70_takes_head(w.cols);
     const int mult_cap = (top_k == 1 || (top_k <= 32 && m <= 64)) ? 4 : 2;
     const int n_blocks = choose_s8tc_topk_blocks(valid_vocab, sms, mult_cap);
 

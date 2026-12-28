@@ -54,6 +54,8 @@ PrefillIoLayout layout_prefill_io(int target, int hidden) {
     return l;
 }
 
+constexpr int k_min_prefill_rows = 64;
+
 void release_prefill_scratch(State& st) noexcept {
     st.prefill_scratch = cuda::Arena{};
     st.prefill_io_arena = cuda::Arena{};
@@ -72,7 +74,7 @@ void release_prefill_scratch(State& st) noexcept {
 }  // namespace
 
 std::size_t NemochonkRuntime::measure_prefill_scratch_bytes(int target) const {
-    const int t = std::max(target, 64);
+    const int t = std::max(target, k_min_prefill_rows);
     StepGraphKey key{};
     key.bucket_rows = 0;
     key.head_kind = StepHeadKind::prefill_last;
@@ -107,11 +109,15 @@ void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
         state_->prefill_io_arena.data() != nullptr) {
         return;
     }
-    const int target = std::max(chunk_tokens, 64);
+    const int target = std::max(chunk_tokens, k_min_prefill_rows);
     const std::size_t need = measure_prefill_scratch_bytes(target);
     const PrefillIoLayout io = layout_prefill_io(target, model_.hidden);
-    if (state_->prefill_scratch.capacity_bytes() < need) state_->prefill_scratch.resize(need);
+    if (state_->prefill_scratch.capacity_bytes() < need) {
+        state_->prefill_scratch.release();  // first: begin_prefill made room for the difference only
+        state_->prefill_scratch.resize(need);
+    }
     if (state_->prefill_io_arena.capacity_bytes() < io.total_bytes) {
+        state_->prefill_io_arena.release();
         state_->prefill_io_arena.resize(io.total_bytes);
     }
     auto* base = static_cast<std::byte*>(state_->prefill_io_arena.data());
@@ -165,6 +171,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     int staged_chunk_cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
     SpillMoe::PrefillGuard spill_guard;
     struct ClearSpillPrefill {
+        NemochonkRuntime* rt = nullptr;
         State* st = nullptr;
         Stream stream = nullptr;
         bool release_scratch = false;
@@ -172,14 +179,19 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             if (st == nullptr) return;
             st->active_spill_prefill = nullptr;
             if (release_scratch &&
-                (st->prefill_scratch.capacity_bytes() > 0 ||
-                 st->prefill_io_arena.capacity_bytes() > 0 ||
+                (st->prefill_scratch_hwm > k_min_prefill_rows ||
                  st->prefill_taps_arena.capacity_bytes() > 0)) {
                 cuda::drain_teardown(stream);
                 release_prefill_scratch(*st);
+                // Keep what a few tokens need, before the experts take their room back: a short piece borrows none.
+                try {
+                    rt->ensure_prefill_scratch(k_min_prefill_rows);
+                } catch (...) {
+                    release_prefill_scratch(*st);
+                }
             }
         }
-    } clear_spill_prefill{state_.get(), s, weights_->spill_moe != nullptr};
+    } clear_spill_prefill{this, state_.get(), s, weights_->spill_moe != nullptr};
     if (weights_->spill_moe != nullptr) {
         if (state_->pending_spill_settle_rows > 0) {
             weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
@@ -197,7 +209,9 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                 : 0u;
         const std::size_t state_bytes_per_tok = stream_bytes_per_tok + taps_bytes_per_tok;
 
-        int est_chunk = std::min(n_tok, staged_chunk_cap);
+        const int whole = std::min(n_tok, staged_chunk_cap);
+        int piece = staged_chunk_cap;
+        int est_chunk = whole;
         while (true) {
             const std::size_t est_scratch = measure_prefill_scratch_bytes(est_chunk);
             const std::size_t est_io = layout_prefill_io(est_chunk, model_.hidden).total_bytes;
@@ -208,10 +222,21 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                                                              state_bytes_per_tok);
             if (spill_guard.is_staged() || est_chunk <= 512 ||
                 n_tok <= weights_->spill_moe->crossover_tokens()) {
-                staged_chunk_cap = est_chunk;
+                staged_chunk_cap = piece;
                 break;
             }
-            est_chunk = std::max(512, est_chunk / 2);
+            // By quarters of the planned piece, not of this text: the size found is kept, and a short text says nothing about what fits.
+            while (piece > 512 && piece >= est_chunk) piece = std::max(512, piece / 4 * 3 / 256 * 256);
+            est_chunk = std::min(est_chunk, piece);
+        }
+        const bool too_tight = !spill_guard.is_staged() && n_tok > weights_->spill_moe->crossover_tokens();
+        if ((est_chunk < whole || too_tight) && !state_->said_small_pieces) {
+            state_->said_small_pieces = true;
+            char note[200];
+            std::snprintf(note, sizeof(note), "nemochonk: the card has no room to read %d tokens at once (%.1f GiB of scratch): %s", whole,
+                          static_cast<double>(measure_prefill_scratch_bytes(whole)) / (1u << 30),
+                          too_tight ? "reading a few at a time, slowly" : "reading smaller pieces");
+            log::warn(note);
         }
         state_->active_spill_prefill = &spill_guard;
     }
@@ -408,11 +433,11 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                     out.processed_tokens = done;
                     return out;
                 }
-                if (done > 0 && weights_->spill_moe != nullptr && spill_guard.is_staged()) {
-                    spill_guard.prefetch_pass_start(s);
-                }
                 const int pass_toks = std::min(n_tok - done, span_plan.span_tokens);
                 const int num_chunks = math::ceil_div(pass_toks, chunk_cap);
+                if (weights_->spill_moe != nullptr && spill_guard.is_staged()) {
+                    spill_guard.prefetch_pass_start(num_chunks, s);
+                }
 
                 for (int ci = 0; ci < num_chunks; ++ci) {
                     const int chunk_offset = ci * chunk_cap;

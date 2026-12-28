@@ -113,49 +113,70 @@ inline constexpr std::string_view k_deepseek_default_template = R"jinja({%- macr
 
 }  // namespace
 
-const text::ChatDialect& chat_dialect() noexcept {
-    static constexpr text::ChatDialect k_dialect{
-        .name = "deepseek41",
-        .framing = text::ChatFraming::inline_tags,
-        .effort_policy = text::EffortPolicy::passthrough,
-        .strip_generation_tags = true,
-        .require_template = false,
-        .add_generation_prompt = true,
-        .normalize_content_parts = true,
-        .trim_stream_text = true,
-        .probe_token = k_user_token,
-        .probe_token_alt = k_assistant_token,
-        .turn_open = k_assistant_token,
-        .turn_close = {},
-        .text_channel = {},
-        .thinking_channel = {},
-        .tool_json_channel = {},
-        .tool_text_channel = {},
-        .tool_error_channel = {},
-        .think_open = k_think_open,
-        .think_close = k_think_close,
-        .tool_open = k_dsml_calls_open,
-        .tool_close = k_dsml_calls_close,
-        .required_stops = {k_eos_token},
-        .optional_stops = {},
-        .grammar_hard_stops = {},
-        .image_placeholder = k_image_placeholder,
-        .fallback_image_placeholder_id = k_image_token_id,
-        .fallback_template = k_deepseek_default_template,
-        .tag_tools = {
-            .invoke_open = k_dsml_invoke_open,
-            .invoke_name_close = k_dsml_invoke_name_close,
-            .invoke_close = k_dsml_invoke_close,
-            .param_open = k_dsml_param_open,
-            .param_name_close = k_dsml_param_name_close,
-            .param_close = k_dsml_param_close,
-            .param_string_true_attr = k_dsml_param_str_true,
-            .param_string_false_attr = k_dsml_param_str_false,
-            .unwrap_param_newlines = false,
-        },
-        .tool_framing = text::ToolFraming::inline_xml,
-    };
-    return k_dialect;
-}
+namespace {
+
+constexpr text::ChatDialect k_dialect_joined{
+    .name = "deepseek41",
+    .framing = text::ChatFraming::inline_tags,
+    .effort_policy = text::EffortPolicy::passthrough,
+    .strip_generation_tags = true,
+    .require_template = false,
+    .add_generation_prompt = true,
+    .normalize_content_parts = true,
+    .trim_stream_text = true,
+    .probe_token = k_user_token,
+    .probe_token_alt = k_assistant_token,
+    .turn_open = k_assistant_token,
+    .turn_close = {},
+    .text_channel = {},
+    .thinking_channel = {},
+    .tool_json_channel = {},
+    .tool_text_channel = {},
+    .tool_error_channel = {},
+    .think_open = k_think_open,
+    .think_close = k_think_close,
+    .tool_open = k_dsml_calls_open,
+    .tool_close = k_dsml_calls_close,
+    .required_stops = {k_eos_token},
+    .optional_stops = {},
+    .grammar_hard_stops = {},
+    .image_placeholder = k_image_placeholder,
+    .fallback_image_placeholder_id = k_image_token_id,
+    .fallback_template = k_deepseek_default_template,
+    .tag_tools = {
+        .invoke_open = k_dsml_invoke_open,
+        .invoke_name_close = k_dsml_invoke_name_close,
+        .invoke_close = k_dsml_invoke_close,
+        .param_open = k_dsml_param_open,
+        .param_name_close = k_dsml_param_name_close,
+        .param_close = k_dsml_param_close,
+        .param_string_true_attr = k_dsml_param_str_true,
+        .param_string_false_attr = k_dsml_param_str_false,
+        .unwrap_param_newlines = false,
+    },
+    .tool_framing = text::ToolFraming::inline_xml,
+};
+
+constexpr text::ChatDialect k_dialect_spaced = [] {
+    text::ChatDialect d = k_dialect_joined;
+    d.tool_open = k_dsml_spaced_calls_open;
+    d.tool_close = k_dsml_spaced_calls_close;
+    d.tag_tools.invoke_open = k_dsml_spaced_invoke_open;
+    d.tag_tools.invoke_close = k_dsml_spaced_invoke_close;
+    d.tag_tools.param_open = k_dsml_spaced_param_open;
+    d.tag_tools.param_close = k_dsml_spaced_param_close;
+    return d;
+}();
+
+constexpr text::ChatDialect k_dialect = [] {
+    text::ChatDialect d = k_dialect_joined;
+    d.variant_marker = k_dsml_spaced_calls_open;
+    d.variant = &k_dialect_spaced;
+    return d;
+}();
+
+}  // namespace
+
+const text::ChatDialect& chat_dialect() noexcept { return k_dialect; }
 
 }  // namespace seppia::models::deepseek

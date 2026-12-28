@@ -350,6 +350,13 @@ void test_load_progress_is_sink_only() {
 
     cli::LoadProgressHud disabled(false, "qwen4-35b-a3b");
     disabled.stop();
+
+    int passed_on = 0;
+    cli::LoadProgressHud shown(true, "qwen4-35b-a3b", [&](std::string_view word, std::string_view) { passed_on += word == "load"; });
+    log::progress("load", "done=13 total=40 label=weights");
+    shown.stop();
+    log::progress("load", "done=14 total=40 label=weights");
+    SEPPIA_TEST_EQ(passed_on, 1);
 }
 
 std::string line_with(std::string_view text, std::string_view needle) {

@@ -1,5 +1,6 @@
 #include "kernels/attn/mla.h"
 #include "kernels/attn/mla_common.cuh"
+#include "kernels/attn/mla_prefill_sm70.h"
 
 #include "core/check.h"
 #include "core/cuda_check.h"
@@ -576,6 +577,11 @@ void dual_branch_prefill(const DualBranchArgs& args, Stream stream) {
         args.softmax_scale > 0.0f ? args.softmax_scale
                                   : (1.0f / std::sqrt(static_cast<float>(args.head_dim)));
     const YarnCoeff yc = make_yarn_coeff(args.rope);
+    if (launch_dual_branch_split_sm70(args, yc, sm_scale, stream)) return;
+    if (dual_branch_prefill_sm70_supported(args)) {
+        launch_dual_branch_prefill_sm70(args, yc, sm_scale, stream);
+        return;
+    }
     const bool split = (args.precision == PrecisionMode::fp16_split);
     if (split) {
         if (args.kv_format == LatentKvFormat::fp16) {

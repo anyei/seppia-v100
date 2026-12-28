@@ -1,4 +1,5 @@
 #include "kernels/dense/s8tc_device.cuh"
+#include "kernels/dense/s8tc_sm70.h"
 
 #include "core/check.h"
 #include "core/cuda_check.h"
@@ -1193,6 +1194,7 @@ void s8tc_gated_mix_q8(const weights::Dense& w, int m, const int32_t* q8_qs, con
                  "dense::s8tc_gated_mix_q8: invalid descriptor");
     int32_t* qs_o = spec.emit_q8 ? q8_qs_out : nullptr;
     float2* ds_o = spec.emit_q8 ? q8_ds_out : nullptr;
+    if (s8tc_sm70_gated_mix(w, m, q8_qs, q8_ds, xn, out_bf16, qs_o, ds_o, spec, stream)) return;
     dispatch_s8tc_fmt(w.format, "dense::s8tc_gated_mix_q8: unsupported format", [&](auto fmt_c) {
         launch_s8tc_gated_mix_fmt<std::decay_t<decltype(fmt_c)>::value>(
             w, m, q8_qs, q8_ds, xn, split_partial, split_done, out_bf16, qs_o, ds_o, spec, sms,
@@ -1216,6 +1218,10 @@ void s8tc_silu_q8_fused(const weights::Dense& w, int m, const int32_t* q8_qs, co
     SEPPIA_CHECK(split_partial != nullptr && split_done != nullptr &&
                      row_pairs <= k_q8_done_max_tiles,
                  "dense::s8tc_silu_q8_fused: invalid split scratch or row_pairs");
+    if (s8tc_sm70_silu(w, m, q8_qs, q8_ds, split_partial, split_done, silu_bf16_out, tail_out, q8_qs_out, q8_ds_out, spec,
+                       sms, stream)) {
+        return;
+    }
     const int max_partial_tiles = static_cast<int>(
         k_q8_partial_floats / (static_cast<std::size_t>(k_max_batch_decode_m) * 16u));
     const int max_sk =
@@ -1253,6 +1259,7 @@ void s8tc_swiglu_q8(const weights::Dense& w_gate, const weights::Dense& w_up, in
     const auto* wu = static_cast<const uint8_t*>(w_up.data);
     int32_t* qs_o = emit_q8 ? q8_qs_out : nullptr;
     float2* ds_o = emit_q8 ? q8_ds_out : nullptr;
+    if (s8tc_sm70_swiglu(w_gate, w_up, m, q8_qs, q8_ds, split_partial, split_done, out_bf16, qs_o, ds_o, sms, stream)) return;
     const int n_blks = w_gate.cols >> 5;
     const int eff_sms = std::max(1, sms);
     const int max_partial_tiles = static_cast<int>(

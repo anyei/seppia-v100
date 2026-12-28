@@ -320,7 +320,7 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
                 last_sealed_pages = full_pages;
             }
         }
-        if (waiting_requests() > 0) {
+        if (waiting_requests() > 0 && batch_spec_.max_slots > 1) {  // with one slot the others wait for the end anyway
             handoff_to_batch = true;
             return false;
         }

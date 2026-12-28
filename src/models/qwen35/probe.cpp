@@ -100,6 +100,12 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     }
     cfg.shared_inter_size =
         gguf_int(file, pfx, "expert_shared_feed_forward_length", cfg.shared_inter_size);
+    if (pfx == "qwen35." && gguf_int(file, pfx, "expert_count", 0) == 0) {
+        // The dense models name no experts: the defaults here are those of the 35B.
+        cfg.experts = 0;
+        cfg.top_k = 0;
+        cfg.shared_inter_size = 0;
+    }
     cfg.full_attn_interval = gguf_int(file, pfx, "full_attention_interval", cfg.full_attn_interval);
     cfg.gdn_k_heads = gguf_int(file, pfx, "ssm.group_count", cfg.gdn_k_heads);
     cfg.gdn_v_heads = gguf_int(file, pfx, "ssm.time_step_rank", cfg.gdn_v_heads);

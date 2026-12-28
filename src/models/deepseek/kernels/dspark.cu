@@ -22,10 +22,11 @@ __device__ __forceinline__ uint64_t splitmix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-__device__ __forceinline__ float uniform_open01(uint64_t seed, uint64_t pos, uint64_t idx) {
-    const uint64_t h = splitmix64(seed ^ (pos * 0x9E3779B97F4A7C15ULL) ^ idx);
-    const uint32_t u24 = static_cast<uint32_t>((h >> 40) & 0xFFFFFFu);
-    return (static_cast<float>(u24) + 0.5f) * (1.0f / 16777216.0f);
+// -log(-log(1 - v)), v uniform with its fine steps near 0, where the large values come from. Never +infinity.
+__device__ __forceinline__ float gumbel(uint64_t seed, uint64_t pos, uint64_t idx) {
+    const uint64_t h = splitmix64(splitmix64(seed ^ (pos * 0x9E3779B97F4A7C15ULL)) ^ idx);
+    const float v = (static_cast<float>(static_cast<uint32_t>(h >> 32)) + 0.5f) * (1.0f / 4294967296.0f);
+    return -logf(-log1pf(-v));
 }
 
 __global__ void __launch_bounds__(32)
@@ -37,31 +38,28 @@ fill_block_tokens_kernel(const int32_t* __restrict__ anchor_dev, int32_t noise_t
 }
 
 __global__ void __launch_bounds__(256)
-add_main_hidden_bf16_kernel(__nv_bfloat16* __restrict__ dst, const __nv_bfloat16* __restrict__ src,
-                            int count) {
-    const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (idx >= count) return;
-    dst[idx] = __float2bfloat16_rn(__bfloat162float(dst[idx]) + __bfloat162float(src[idx]));
-}
-
-__global__ void __launch_bounds__(256)
 copy_markov_feat_kernel(const int32_t* __restrict__ prev_tok_dev,
-                        const __nv_bfloat16* __restrict__ w2_bf16, int vocab, int rank,
+                        const __nv_bfloat16* __restrict__ w1_bf16, int vocab, int rank,
                         __nv_bfloat16* __restrict__ out_feat) {
     const int d = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (d >= rank) return;
     const int32_t tok = *prev_tok_dev;
     if (tok >= 0 && tok < vocab) {
-        out_feat[d] = w2_bf16[static_cast<std::size_t>(tok) * rank + d];
+        out_feat[d] = w1_bf16[static_cast<std::size_t>(tok) * rank + d];
     } else {
         out_feat[d] = __float2bfloat16_rn(0.0f);
     }
 }
 
+// logits += w2 * feature, sixteen bytes of a row at a time. Each block leaves its best value and word: of the logits
+// themselves, or (Draw) of logits / temperature + Gumbel noise, whose best word is a draw from softmax(logits / temperature).
+template <bool Draw>
 __global__ void __launch_bounds__(256)
-markov_adjust_logits_kernel(float* __restrict__ logits, const __nv_bfloat16* __restrict__ feat,
-                            const __nv_bfloat16* __restrict__ w1_bf16, int vocab, int rank) {
+markov_pick_kernel(float* __restrict__ logits, const __nv_bfloat16* __restrict__ feat,
+                   const __nv_bfloat16* __restrict__ w2_bf16, int vocab, int rank, float temperature, uint64_t seed, int pos,
+                   float2* __restrict__ block_best) {
     __shared__ float s_feat[512];
+    __shared__ float2 s_best[8];
     const int tid = static_cast<int>(threadIdx.x);
     for (int d = tid; d < rank; d += 256) {
         s_feat[d] = __bfloat162float(feat[d]);
@@ -69,19 +67,64 @@ markov_adjust_logits_kernel(float* __restrict__ logits, const __nv_bfloat16* __r
     __syncthreads();
 
     const int row = static_cast<int>(blockIdx.x) * 256 + tid;
-    if (row >= vocab) return;
-    const __nv_bfloat16* w_row = w1_bf16 + static_cast<std::size_t>(row) * rank;
-    float acc = 0.0f;
-    for (int d = 0; d < rank; ++d) {
-        acc = fmaf(__bfloat162float(w_row[d]), s_feat[d], acc);
+    float best = -CUDART_INF_F;
+    if (row < vocab) {
+        const auto* const w = reinterpret_cast<const uint4*>(w2_bf16 + static_cast<std::size_t>(row) * rank);
+        float acc = 0.0f;
+        for (int q = 0; q < rank / 8; ++q) {
+            const uint4 v = __ldg(w + q);
+            const uint32_t word[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                acc = fmaf(__uint_as_float(word[k] << 16), s_feat[q * 8 + 2 * k], acc);
+                acc = fmaf(__uint_as_float(word[k] & 0xFFFF0000u), s_feat[q * 8 + 2 * k + 1], acc);
+            }
+        }
+        acc += logits[row];
+        logits[row] = acc;
+        if (!isnan(acc)) best = Draw ? acc / temperature + gumbel(seed, static_cast<uint64_t>(pos), static_cast<uint64_t>(row)) : acc;
     }
-    logits[row] += acc;
+    const int lane = tid & 31, warp = tid >> 5;
+    float top = best;
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) top = fmaxf(top, __shfl_xor_sync(0xFFFFFFFFu, top, d));
+    const uint32_t who = __ballot_sync(0xFFFFFFFFu, best == top);
+    if (lane == 0) s_best[warp] = make_float2(top, __int_as_float(row + __ffs(who) - 1));
+    __syncthreads();
+    if (tid == 0) {
+        float2 b = s_best[0];
+#pragma unroll
+        for (int k = 1; k < 8; ++k) {
+            if (s_best[k].x > b.x) b = s_best[k];
+        }
+        block_best[blockIdx.x] = b;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+pick_best_kernel(const float2* __restrict__ block_best, int blocks, int32_t* __restrict__ out_tok) {
+    __shared__ float2 s_best[256];
+    const int tid = static_cast<int>(threadIdx.x);
+    float2 b = make_float2(-CUDART_INF_F, __int_as_float(0));
+    const auto better = [](float2 p, float2 q) {  // is p to be taken instead of q
+        return p.x > q.x || (p.x == q.x && __float_as_int(p.y) < __float_as_int(q.y));
+    };
+    for (int i = tid; i < blocks; i += 256) {
+        if (i == tid || better(block_best[i], b)) b = block_best[i];
+    }
+    s_best[tid] = tid < blocks ? b : make_float2(-CUDART_INF_F, __int_as_float(0x7FFFFFFF));
+    __syncthreads();
+    for (int n = 128; n > 0; n >>= 1) {
+        if (tid < n && better(s_best[tid + n], s_best[tid])) s_best[tid] = s_best[tid + n];
+        __syncthreads();
+    }
+    if (tid == 0) *out_tok = __float_as_int(s_best[0].y);
 }
 
 __global__ void __launch_bounds__(256)
 eval_conf_pre_norm_kernel(const __nv_bfloat16* __restrict__ hcout,
                           const __nv_bfloat16* __restrict__ markov_feat,
-                          const __nv_bfloat16* __restrict__ conf_w, int hidden, int markov_dim,
+                          const float* __restrict__ conf_w, int hidden, int markov_dim,
                           int n_out, float* __restrict__ out_conf) {
     const int r = static_cast<int>(blockIdx.x);
     if (r >= n_out) return;
@@ -97,11 +140,11 @@ eval_conf_pre_norm_kernel(const __nv_bfloat16* __restrict__ hcout,
 
     float sum = 0.0f;
     for (int d = tid; d < hidden; d += 256) {
-        sum = fmaf(__bfloat162float(h_row[d]), __bfloat162float(__ldg(conf_w + d)), sum);
+        sum = fmaf(__bfloat162float(h_row[d]), __ldg(conf_w + d), sum);
     }
     if (m_row != nullptr) {
         for (int d = tid; d < markov_dim; d += 256) {
-            sum = fmaf(__bfloat162float(m_row[d]), __bfloat162float(__ldg(conf_w + hidden + d)),
+            sum = fmaf(__bfloat162float(m_row[d]), __ldg(conf_w + hidden + d),
                        sum);
         }
     }
@@ -117,150 +160,6 @@ eval_conf_pre_norm_kernel(const __nv_bfloat16* __restrict__ hcout,
         if (lane == 0) {
             out_conf[r] = 1.0f / (1.0f + expf(-tot));
         }
-    }
-}
-
-__global__ void __launch_bounds__(256)
-sample_sparse_gumbel_kernel(const float* __restrict__ logits, int vocab, int row_idx, int k_sparse,
-                            float temperature, uint64_t seed, int pos, int32_t* __restrict__ out_tok,
-                            int32_t* __restrict__ out_ids, float* __restrict__ out_probs) {
-    __shared__ float sm_val[256];
-    __shared__ int32_t sm_idx[256];
-    __shared__ float top_val[64];
-    __shared__ int32_t top_idx[64];
-    __shared__ float s_max;
-    __shared__ float s_sum;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int k = (k_sparse <= 64) ? k_sparse : 64;
-    const float inv_t = (temperature > 1e-6f) ? (1.0f / temperature) : 1.0f;
-
-    float local_max = -CUDART_INF_F;
-    for (int i = tid; i < vocab; i += 256) {
-        const float v = logits[i];
-        if (!isnan(v) && v > local_max) local_max = v;
-    }
-    sm_val[tid] = local_max;
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) sm_val[tid] = fmaxf(sm_val[tid], sm_val[tid + s]);
-        __syncthreads();
-    }
-    if (tid == 0) s_max = sm_val[0];
-    __syncthreads();
-
-    const float gmax = s_max;
-    float local_sum = 0.0f;
-    for (int i = tid; i < vocab; i += 256) {
-        const float v = logits[i];
-        if (!isnan(v)) {
-            local_sum += expf((v - gmax) * inv_t);
-        }
-    }
-    sm_val[tid] = local_sum;
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) sm_val[tid] += sm_val[tid + s];
-        __syncthreads();
-    }
-    if (tid == 0) s_sum = fmaxf(sm_val[0], 1e-30f);
-    __syncthreads();
-    const float inv_sum = 1.0f / s_sum;
-
-    for (int rank = 0; rank < k; ++rank) {
-        float best_v = -CUDART_INF_F;
-        int32_t best_i = -1;
-        for (int i = tid; i < vocab; i += 256) {
-            bool used = false;
-            for (int prev = 0; prev < rank; ++prev) {
-                if (top_idx[prev] == i) {
-                    used = true;
-                    break;
-                }
-            }
-            if (used) continue;
-            const float v = logits[i];
-            if (!isnan(v) && (v > best_v || (v == best_v && (best_i < 0 || i < best_i)))) {
-                best_v = v;
-                best_i = i;
-            }
-        }
-        sm_val[tid] = best_v;
-        sm_idx[tid] = best_i;
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tid < s) {
-                const float ov = sm_val[tid + s];
-                const int32_t oi = sm_idx[tid + s];
-                if (ov > sm_val[tid] || (ov == sm_val[tid] && oi >= 0 &&
-                                         (sm_idx[tid] < 0 || oi < sm_idx[tid]))) {
-                    sm_val[tid] = ov;
-                    sm_idx[tid] = oi;
-                }
-            }
-            __syncthreads();
-        }
-        if (tid == 0) {
-            top_val[rank] = sm_val[0];
-            top_idx[rank] = sm_idx[0];
-        }
-        __syncthreads();
-    }
-
-    if (tid < k) {
-        const int32_t idx = top_idx[tid];
-        out_ids[static_cast<std::size_t>(row_idx) * k_sparse + tid] = idx;
-        out_probs[static_cast<std::size_t>(row_idx) * k_sparse + tid] =
-            (idx >= 0) ? (expf((top_val[tid] - gmax) * inv_t) * inv_sum) : 0.0f;
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        if (temperature <= 1e-6f) {
-            out_tok[row_idx] = top_idx[0] >= 0 ? top_idx[0] : 0;
-        } else {
-            float best_g = -CUDART_INF_F;
-            int32_t best_t = top_idx[0] >= 0 ? top_idx[0] : 0;
-            for (int i = 0; i < k; ++i) {
-                if (top_idx[i] < 0) continue;
-                const float u = uniform_open01(seed, static_cast<uint64_t>(pos + row_idx),
-                                               static_cast<uint64_t>(top_idx[i]));
-                const float g = (top_val[i] - gmax) * inv_t - logf(-logf(u));
-                if (g > best_g) {
-                    best_g = g;
-                    best_t = top_idx[i];
-                }
-            }
-            out_tok[row_idx] = best_t;
-        }
-    }
-}
-
-__global__ void __launch_bounds__(256)
-copy_tap_rows_to_ring_kernel(const __nv_bfloat16* __restrict__ src,
-                             __nv_bfloat16* __restrict__ ring, int start_slot, int n_rows,
-                             int row_elems, int ring_slots) {
-    const int r = static_cast<int>(blockIdx.x);
-    if (r >= n_rows) return;
-    const int slot = (start_slot + r) % ring_slots;
-    const __nv_bfloat16* s = src + static_cast<std::size_t>(r) * row_elems;
-    __nv_bfloat16* d = ring + static_cast<std::size_t>(slot) * row_elems;
-    for (int i = static_cast<int>(threadIdx.x); i < row_elems; i += 256) {
-        d[i] = s[i];
-    }
-}
-
-__global__ void __launch_bounds__(256)
-copy_ring_to_linear_kernel(const __nv_bfloat16* __restrict__ ring,
-                           __nv_bfloat16* __restrict__ dst, int start_slot, int n_rows,
-                           int row_elems, int ring_slots) {
-    const int r = static_cast<int>(blockIdx.x);
-    if (r >= n_rows) return;
-    const int slot = (start_slot + r) % ring_slots;
-    const __nv_bfloat16* s = ring + static_cast<std::size_t>(slot) * row_elems;
-    __nv_bfloat16* d = dst + static_cast<std::size_t>(r) * row_elems;
-    for (int i = static_cast<int>(threadIdx.x); i < row_elems; i += 256) {
-        d[i] = s[i];
     }
 }
 
@@ -284,62 +183,31 @@ void fill_block_tokens(const int32_t* anchor_dev, int32_t noise_token, int block
     CUDA_CHECK(cudaGetLastError());
 }
 
-void add_main_hidden_bf16(__nv_bfloat16* embed_bf16, const __nv_bfloat16* main_h_bf16, int count,
-                          Stream stream) {
-    if (count <= 0) return;
-    const unsigned grid = static_cast<unsigned>((count + 255) / 256);
-    add_main_hidden_bf16_kernel<<<grid, 256, 0, stream>>>(embed_bf16, main_h_bf16, count);
+void markov_pick(float* logits_f32, const int32_t* prev_tok_dev, const __nv_bfloat16* w1_bf16, const __nv_bfloat16* w2_bf16, int vocab,
+                 int rank, __nv_bfloat16* out_feat_bf16, float temperature, uint64_t seed, int pos, float2* block_best,
+                 int32_t* out_tok_dev, Stream stream) {
+    const bool has_markov = w1_bf16 != nullptr && w2_bf16 != nullptr;
+    SEPPIA_CHECK(vocab > 0 && rank >= 0 && rank <= 512 && rank % 8 == 0, "dspark::markov_pick: invalid dims");
+    if (has_markov && rank > 0) {
+        copy_markov_feat_kernel<<<static_cast<unsigned>((rank + 255) / 256), 256, 0, stream>>>(prev_tok_dev, w1_bf16, vocab, rank,
+                                                                                              out_feat_bf16);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    const auto blocks = static_cast<unsigned>((vocab + 255) / 256);
+    const auto kernel = temperature > 0.0f ? markov_pick_kernel<true> : markov_pick_kernel<false>;
+    kernel<<<blocks, 256, 0, stream>>>(logits_f32, out_feat_bf16, w2_bf16, vocab, has_markov ? rank : 0, temperature, seed, pos, block_best);
     CUDA_CHECK(cudaGetLastError());
-}
-
-void markov_adjust_logits(float* logits_f32, const int32_t* prev_tok_dev,
-                          const __nv_bfloat16* w1_bf16, const __nv_bfloat16* w2_bf16, int vocab,
-                          int rank, __nv_bfloat16* out_feat_bf16, Stream stream) {
-    SEPPIA_CHECK(vocab > 0 && rank > 0 && rank <= 512,
-                 "dspark::markov_adjust_logits: invalid dims");
-    const unsigned fgrid = static_cast<unsigned>((rank + 255) / 256);
-    copy_markov_feat_kernel<<<fgrid, 256, 0, stream>>>(prev_tok_dev, w2_bf16, vocab, rank,
-                                                       out_feat_bf16);
-    const unsigned vgrid = static_cast<unsigned>((vocab + 255) / 256);
-    markov_adjust_logits_kernel<<<vgrid, 256, 0, stream>>>(logits_f32, out_feat_bf16, w1_bf16,
-                                                           vocab, rank);
+    pick_best_kernel<<<1, 256, 0, stream>>>(block_best, static_cast<int>(blocks), out_tok_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void eval_conf_pre_norm(const __nv_bfloat16* hcout_pre_norm_bf16,
-                        const __nv_bfloat16* markov_feat_bf16, const __nv_bfloat16* conf_w_bf16,
+                        const __nv_bfloat16* markov_feat_bf16, const float* conf_w_f32,
                         int hidden, int markov_dim, int n_out, float* out_conf_f32, Stream stream) {
     if (n_out <= 0) return;
     eval_conf_pre_norm_kernel<<<static_cast<unsigned>(n_out), 256, 0, stream>>>(
-        hcout_pre_norm_bf16, markov_feat_bf16, conf_w_bf16, hidden, markov_dim, n_out,
+        hcout_pre_norm_bf16, markov_feat_bf16, conf_w_f32, hidden, markov_dim, n_out,
         out_conf_f32);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void sample_sparse_gumbel(const float* logits_f32, int vocab, int row_idx, int k_sparse,
-                          float temperature, uint64_t seed, int pos, int32_t* out_tok_dev,
-                          int32_t* out_sparse_ids_dev, float* out_sparse_probs_dev, Stream stream) {
-    SEPPIA_CHECK(vocab > 0 && k_sparse > 0 && k_sparse <= 64,
-                 "dspark::sample_sparse_gumbel: invalid dims");
-    sample_sparse_gumbel_kernel<<<1, 256, 0, stream>>>(logits_f32, vocab, row_idx, k_sparse,
-                                                       temperature, seed, pos, out_tok_dev,
-                                                       out_sparse_ids_dev, out_sparse_probs_dev);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void copy_tap_rows_to_ring(const __nv_bfloat16* src_taps, __nv_bfloat16* ring_buf, int start_slot,
-                           int n_rows, int row_elems, int ring_slots, Stream stream) {
-    if (n_rows <= 0) return;
-    copy_tap_rows_to_ring_kernel<<<static_cast<unsigned>(n_rows), 256, 0, stream>>>(
-        src_taps, ring_buf, start_slot, n_rows, row_elems, ring_slots);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void copy_ring_to_linear(const __nv_bfloat16* ring_buf, __nv_bfloat16* dst_buf, int start_slot,
-                         int n_rows, int row_elems, int ring_slots, Stream stream) {
-    if (n_rows <= 0) return;
-    copy_ring_to_linear_kernel<<<static_cast<unsigned>(n_rows), 256, 0, stream>>>(
-        ring_buf, dst_buf, start_slot, n_rows, row_elems, ring_slots);
     CUDA_CHECK(cudaGetLastError());
 }
 

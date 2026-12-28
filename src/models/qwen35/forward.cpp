@@ -264,6 +264,7 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
                     .out = gdn_raw_out.data + static_cast<std::size_t>(tok_off) * val_dim,
                     .tokens = tok_cnt,
                     .sms = cfg_.facts.sms,
+                    .cc = cfg_.facts.cc_major * 10 + cfg_.facts.cc_minor,
                     .workspace = gdn_ws.data,
                     .workspace_bytes = gdn_ws.bytes,
                 };
@@ -520,7 +521,8 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
                      .max_pages = state_->max_pages_per_slot,
                      .k_page_stride_bytes = state_->k_page_stride_bytes,
                      .v_page_stride_bytes = state_->v_page_stride_bytes,
-                     .aux_page_stride_bytes = state_->aux_page_stride_bytes},
+                     .aux_page_stride_bytes = state_->aux_page_stride_bytes,
+                     .cc = cfg_.facts.cc()},
                     c.stream);
             } else {
                 for (const PrefillSlotSlice& sl : pf_slices) {
@@ -607,7 +609,8 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
                          .max_pages = state_->max_pages_per_slot,
                          .k_page_stride_bytes = state_->k_page_stride_bytes,
                          .v_page_stride_bytes = state_->v_page_stride_bytes,
-                         .aux_page_stride_bytes = state_->aux_page_stride_bytes},
+                         .aux_page_stride_bytes = state_->aux_page_stride_bytes,
+                         .cc = cfg_.facts.cc()},
                         c.stream);
                 }
             }
@@ -794,7 +797,8 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
                      .max_pages = state_->max_pages_per_slot,
                      .k_page_stride_bytes = state_->k_page_stride_bytes,
                      .v_page_stride_bytes = state_->v_page_stride_bytes,
-                     .aux_page_stride_bytes = state_->aux_page_stride_bytes},
+                     .aux_page_stride_bytes = state_->aux_page_stride_bytes,
+                     .cc = cfg_.facts.cc()},
                     c.stream);
             }
         }
@@ -814,12 +818,71 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
     }
 }
 
+void Qwen35Runtime::run_dense_ffn(nn::Ctx& c, const MoeWeights& mw,
+                                  nn::Tensor<const __nv_bfloat16> x, nn::Tensor<__nv_bfloat16> h,
+                                  const float* next_norm_w, nn::Tensor<__nv_bfloat16> next_norm_out,
+                                  bool x_q8_ready, bool want_next_q8, bool& next_q8_ready,
+                                  const float* cvec_dir) const {
+    auto sc = c.scope();
+    const weights::Dense &gate = mw.shared_gate, &up = mw.shared_up, &down = mw.shared_down;
+    const int tokens = x.rows, hidden = model_.hidden, inter = gate.rows;
+    const gpu::Paths& paths = cfg_.profile.precision.paths;
+    // 8-bit activations: slot 0 has x, slot 1 the gated product on its way to `down`.
+    constexpr int k_act_slot = 1;
+    const bool x_q8 = x_q8_ready || prepare_shared_q8(c, x, {&gate, &up});
+    bool act_q8 = false;
+
+    auto out = c.alloc<__nv_bfloat16>(tokens, hidden);
+    auto act = c.alloc<__nv_bfloat16>(tokens, inter);
+    if (kernels::dense::can_gemv_swiglu_q8(gate, up, tokens)) {
+        const bool act_as_q8 = kernels::dense::can_prepare_q8_1(down, tokens);
+        if (!c.is_measuring()) {
+            SEPPIA_CHECK(x_q8, "qwen35: feed-forward input is not quantized");
+            act_q8 = kernels::dense::gemv_swiglu_bf16_prepared(
+                x.data, tokens, hidden, gate, up, act_as_q8 ? nullptr : act.data, cfg_.facts, paths,
+                c.stream, 0, act_as_q8 ? k_act_slot : -1);
+        }
+    } else {
+        auto pair_sc = c.scope();
+        const nn::QuantAct qx =
+            tokens > k_max_decode_m && !x_q8
+                ? nn::prepare_quant_act(c, x, {&gate, &up}, cfg_.facts, paths)
+                : nn::QuantAct{};
+        const auto project = [&](const weights::Dense& w, nn::Tensor<__nv_bfloat16> to) {
+            if (x_q8 && kernels::dense::can_prepare_q8_1(w, tokens)) {
+                run_dense_proj(c, x, w, to, true);
+            } else {
+                nn::Linear{w, nullptr, &cfg_.facts, &paths}.forward(c, x, to, &qx);
+            }
+        };
+        auto up_out = c.alloc<__nv_bfloat16>(tokens, inter);
+        project(gate, act);
+        project(up, up_out);
+        if (!c.is_measuring()) {
+            kernels::norm::swiglu_split(act.data, up_out.data, act.data,
+                                        static_cast<std::size_t>(tokens) * inter, c.stream);
+        }
+    }
+    run_dense_proj(c, act, down, out, act_q8, k_act_slot);
+    if (!c.is_measuring()) {
+        const auto q8 = q8_scratch_if(want_next_q8 && next_norm_w != nullptr);
+        next_q8_ready = hybrid_ops::hc_post_combine(
+            h.data, nullptr, out.data, nullptr, nullptr, nullptr, next_norm_w, next_norm_out.data,
+            tokens, hidden, 1, model_.rms_norm_eps, c.stream, q8.qs, q8.ds, cvec_dir);
+    }
+}
+
 void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
                                   nn::Tensor<const __nv_bfloat16> x, nn::Tensor<__nv_bfloat16> h,
                                   const float* next_norm_w, nn::Tensor<__nv_bfloat16> next_norm_out,
                                   bool is_prefill, const int32_t* active_rows_dev,
-                                  bool want_next_q8, bool& next_q8_ready,
+                                  bool x_q8_ready, bool want_next_q8, bool& next_q8_ready,
                                   const float* cvec_dir) const {
+    if (has_dense_ffn(model_)) {
+        run_dense_ffn(c, mw, x, h, next_norm_w, next_norm_out, x_q8_ready, want_next_q8,
+                      next_q8_ready, cvec_dir);
+        return;
+    }
     auto sc = c.scope();
     const int tokens = x.rows;
     const int hidden = model_.hidden;
@@ -1230,7 +1293,7 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
         const edit::Visit mlp_edit = key.has_cvec_steer() ? edit_plan_.mlp_at(il) : edit::Visit{};
         const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         run_moe_block(c, lw.moe, post_norm_buf, h, next_norm_w, x_norm, false, active_rows_dev,
-                      want_next_q8, x_q8_ready, cvec_dir);
+                      post_q8_ready, want_next_q8, x_q8_ready, cvec_dir);
 
         if (!c.is_measuring() && num_taps_ > 0 && state_->dev_taps != nullptr &&
             tap_slot_[static_cast<std::size_t>(il)] >= 0) {
@@ -1258,7 +1321,7 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
     }
 
     if (!c.is_measuring() && state_->dev_final_h != nullptr) {
-        CUDA_CHECK(cudaMemcpyAsync(state_->dev_final_h, h.data,
+        CUDA_CHECK(cudaMemcpyAsync(state_->dev_final_h, mtp_input(h, x_norm),
                                    static_cast<std::size_t>(tokens) * hidden *
                                        sizeof(__nv_bfloat16),
                                    cudaMemcpyDeviceToDevice, c.stream));
@@ -1640,7 +1703,7 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
         const edit::Visit mlp_edit = edit_plan_.mlp_at(il);
         const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         bool next_q8 = false;
-        run_moe_block(c, lw.moe, post_norm_buf, h, next_norm_w, x_norm, true, nullptr, false,
+        run_moe_block(c, lw.moe, post_norm_buf, h, next_norm_w, x_norm, true, nullptr, false, false,
                       next_q8, cvec_dir);
         if (prefill_taps.data != nullptr && tap_slot_[static_cast<std::size_t>(il)] >= 0) {
             const int slot = tap_slot_[static_cast<std::size_t>(il)];
@@ -1657,7 +1720,7 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
         const int save_rows = std::min(n_tok, state_->batch_logits_rows);
         const int start_row = n_tok - save_rows;
         CUDA_CHECK(cudaMemcpyAsync(
-            state_->dev_final_h, h.data + static_cast<std::size_t>(start_row) * hidden,
+            state_->dev_final_h, mtp_input(h, x_norm) + static_cast<std::size_t>(start_row) * hidden,
             static_cast<std::size_t>(save_rows) * hidden * sizeof(__nv_bfloat16),
             cudaMemcpyDeviceToDevice, stream));
     }
@@ -1666,7 +1729,7 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
         const uint16_t* const all_taps =
             (prefill_taps.data != nullptr)
                 ? prefill_taps.data
-                : ((record_taps && wants_final_h_) ? reinterpret_cast<const uint16_t*>(h.data)
+                : ((record_taps && wants_final_h_) ? reinterpret_cast<const uint16_t*>(mtp_input(h, x_norm))
                                                    : nullptr);
         const int row_elems = (record_taps && num_taps_ > 0) ? (num_taps_ * hidden) : hidden;
         if (slices.empty()) {
@@ -1799,7 +1862,7 @@ std::size_t Qwen35Runtime::measure_prefill_scratch_bytes(int chunk_tokens, int m
             run_linear_layer(m, lw, gdn_layer_slot(il, full_iv), x_norm, h, post_norm_buf, true,
                              nullptr, false, nullptr, false, q8);
         }
-        run_moe_block(m, lw.moe, post_norm_buf, h, nullptr, x_norm, true, nullptr, false, q8);
+        run_moe_block(m, lw.moe, post_norm_buf, h, nullptr, x_norm, true, nullptr, false, false, q8);
     }
     const int max_sl = std::max(1, state_->max_slots);
     auto last_x = m.alloc<__nv_bfloat16>(max_sl, hidden);

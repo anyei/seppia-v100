@@ -12,8 +12,10 @@
 #include "core/perf.h"
 #include "core/stream.h"
 #include "core/vmm.h"
+#include "kernels/moe/moe.h"
 #include "kernels/moe/spill_ring.h"
 #include "models/common/elastic_vmm.h"
+#include "models/common/spill/span_layout.h"
 
 #include <cuda_runtime.h>
 
@@ -45,6 +47,7 @@ constexpr int k_prefill_io_threads = 4;
 constexpr std::size_t k_probe_h2d_bytes = std::size_t{16} << 20;
 constexpr double k_default_pcie_gbps = 12.0;
 constexpr float k_miss_ema_alpha = 0.2f;
+constexpr int k_span_copy_threads = 4;
 
 std::size_t cache_bytes(const model::MoeCacheView& view, std::span<const int> counts) {
     std::size_t bytes = 0;
@@ -232,25 +235,32 @@ struct SpillMoe::Impl {
         std::vector<PromoClaim> active_claims;
     };
 
+    static constexpr std::array<int, k_max_prefill_banks> all_banks(int v) noexcept {
+        std::array<int, k_max_prefill_banks> a{};
+        a.fill(v);
+        return a;
+    }
+
     struct PrefillState {
         bool active = false;
         Stream stream = nullptr;
-        std::array<cuda::DeviceBuffer, 2> w13_buf;
-        std::array<cuda::DeviceBuffer, 2> w2_buf;
+        std::array<cuda::DeviceBuffer, k_max_prefill_banks> w13_buf;
+        std::array<cuda::DeviceBuffer, k_max_prefill_banks> w2_buf;
         std::vector<int32_t> miss_map;
         cuda::DeviceBuffer miss_map_all_dev;
         cuda::DeviceBuffer pe128_dev;
-        std::array<cuda::Event, 2> ready_ev;
-        std::array<cuda::Event, 2> done_ev;
+        std::array<cuda::Event, k_max_prefill_banks> ready_ev;
+        std::array<cuda::Event, k_max_prefill_banks> done_ev;
         std::array<cuda::PinnedHost, 2> io_stage_pin;
         std::array<cuda::Event, 2> io_stage_ev;
         std::array<bool, 2> io_stage_in_flight{false, false};
         int io_stage_cursor = 0;
-        std::array<int, 2> bank_layer{-1, -1};
-        std::array<int, 2> bank_wave{-1, -1};
-        std::array<bool, 2> bank_used{false, false};
-        std::array<bool, 2> bank_done_recorded{false, false};
+        std::array<int, k_max_prefill_banks> bank_layer = all_banks(-1);
+        std::array<int, k_max_prefill_banks> bank_wave = all_banks(-1);
+        std::array<bool, k_max_prefill_banks> bank_used{};
+        std::array<bool, k_max_prefill_banks> bank_done_recorded{};
         int active_layer = -1;
+        int pieces = 1, piece = 0;  // of the prompt, which a layer handles in this pass; the one it is at
         std::vector<std::vector<int32_t>> off_experts;
         std::vector<std::size_t> pe128_offsets;
         std::size_t pe128_total_elems = 0;
@@ -311,6 +321,49 @@ struct SpillMoe::Impl {
 
     std::unique_ptr<ExpertPool> pool;
 
+    struct SpanState {
+        int max_rows = 0;
+        int max_card_pairs = 0;
+        int forced_copies = -1;
+        double copy_s = 0.0;        // one expert to the card
+        double cpu_expert_s = 0.0;  // the CPUs: per expert, and per pair on top
+        double cpu_pair_s = 0.0;
+        cuda::DeviceBuffer dev;
+        uint16_t* x_f16 = nullptr;
+        float* x_scale = nullptr;
+        float* results = nullptr;
+        uint16_t* act = nullptr;
+        uint16_t* act_f16 = nullptr;
+        float* act_scale = nullptr;
+        kernels::moe::TileDesc* tiles = nullptr;
+        int32_t* token = nullptr;
+        int32_t* same = nullptr;  // 0, 1, 2, ...
+        int32_t* where = nullptr;
+        std::array<std::byte*, 2> bank{};
+        std::array<cuda::Event, 2> bank_ready, bank_done;
+        cuda::PinnedHost h_x, h_ids, h_tiles, h_token, h_where;
+        cuda::MappedHost h_out;
+        SpillSpanReport report{};
+    };
+    SpanState span;
+
+    std::atomic<bool> batch_cancel{false};
+    const ExpertBatch* batch_job = nullptr;  // under server_mu
+    double batch_s = 0.0;
+
+    void submit_batch(const ExpertBatch& b) {
+        {
+            std::lock_guard lk(server_mu);
+            SEPPIA_CHECK(batch_job == nullptr && !window_active.load(std::memory_order_acquire), "SpillMoe: the CPU side is busy");
+            batch_job = &b;
+        }
+        server_cv.notify_one();
+    }
+    void wait_batch() noexcept {
+        std::unique_lock lk(server_mu);
+        server_idle_cv.wait(lk, [&]() noexcept { return batch_job == nullptr; });
+    }
+
     std::mutex server_mu;
     std::condition_variable server_cv;
     std::condition_variable server_idle_cv;
@@ -356,7 +409,10 @@ struct SpillMoe::Impl {
         server_thread = std::thread([this]() noexcept { server_loop(); });
     }
 
+    std::vector<int> server_cpus;
+
     void server_loop() noexcept {
+        if (!server_cpus.empty()) (void)os::pin_current_thread(server_cpus);
         auto* bell = bell_host();
         std::atomic_ref<uint32_t> ring_ticket(bell->ring_ticket);
         std::atomic_ref<uint32_t> done_ticket(bell->done_ticket);
@@ -368,9 +424,23 @@ struct SpillMoe::Impl {
                 server_in_window = false;
                 server_idle_cv.notify_all();
                 server_cv.wait(lk, [&]() noexcept {
-                    return stop_server.load(std::memory_order_acquire) ||
+                    return stop_server.load(std::memory_order_acquire) || batch_job != nullptr ||
                            window_active.load(std::memory_order_acquire);
                 });
+                if (const ExpertBatch* const job = batch_job; job != nullptr) {
+                    lk.unlock();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    try {
+                        pool->run_batch(*job);
+                    } catch (...) {
+                        std::lock_guard err_lk(err_mu);
+                        if (!server_err) server_err = std::current_exception();
+                    }
+                    batch_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    lk.lock();
+                    batch_job = nullptr;
+                    continue;  // tells the waiting thread at the top
+                }
                 if (stop_server.load(std::memory_order_acquire)) break;
                 server_in_window = true;
             }
@@ -642,10 +712,25 @@ struct SpillMoe::Impl {
         return -1;
     }
 
-    std::pair<int, int> find_next_wave(int layer_idx, int wave_idx) const noexcept {
-        if (wave_idx + 1 < layer_wave_count(layer_idx)) return {layer_idx, wave_idx + 1};
-        const int next_layer = find_first_non_drafter_layer(layer_idx + 1);
-        return next_layer >= 0 ? std::pair{next_layer, 0} : std::pair{-1, -1};
+    // Where a pass over the layers is: a layer handles its pieces of the prompt one after another, every second one with the
+    // waves backwards, so that the waves still in the banks come first.
+    struct WaveStep {
+        int layer = -1, piece = 0, step = 0;
+    };
+
+    int wave_at(const WaveStep& at) const noexcept {
+        return (at.piece & 1) != 0 ? layer_wave_count(at.layer) - 1 - at.step : at.step;
+    }
+
+    WaveStep step_of(int layer_idx, int wave_idx) const noexcept {
+        const int piece = layer_idx == prefill.active_layer ? prefill.piece : 0;
+        return {layer_idx, piece, (piece & 1) != 0 ? layer_wave_count(layer_idx) - 1 - wave_idx : wave_idx};
+    }
+
+    WaveStep next_step(const WaveStep& at) const noexcept {
+        if (at.step + 1 < layer_wave_count(at.layer)) return {at.layer, at.piece, at.step + 1};
+        if (at.piece + 1 < prefill.pieces) return {at.layer, at.piece + 1, 0};
+        return {find_first_non_drafter_layer(at.layer + 1), 0, 0};
     }
 
     bool copy_file_run_pinned(const os::MappedFile& file, const std::byte* src_ptr,
@@ -826,25 +911,38 @@ struct SpillMoe::Impl {
         prefetch_prefill_bank(bank, target_layer, target_wave);
     }
 
+    int bank_of(int layer_idx, int wave_idx) const noexcept {
+        for (int b = 0; b < cfg.prefill_banks; ++b) {
+            if (prefill.bank_layer[b] == layer_idx && prefill.bank_wave[b] == wave_idx) return b;
+        }
+        return -1;
+    }
+
+    // Copies the waves needed from `at` on, one per bank, in the order they are needed. A bank whose wave is not among them is
+    // free: the copy waits until the card has finished with it.
+    void prefetch_waves(WaveStep at, Stream compute_stream) {
+        std::array<std::pair<int, int>, k_max_prefill_banks> want{};
+        std::array<bool, k_max_prefill_banks> keep{};
+        int n = 0;
+        for (; n < cfg.prefill_banks && at.layer >= 0; at = next_step(at)) {
+            const std::pair<int, int> w{at.layer, wave_at(at)};
+            if (std::find(want.begin(), want.begin() + n, w) != want.begin() + n) continue;
+            want[n++] = w;
+            if (const int b = bank_of(w.first, w.second); b >= 0) keep[b] = true;
+        }
+        for (int i = 0, b = 0; i < n; ++i) {
+            if (bank_of(want[i].first, want[i].second) >= 0) continue;
+            while (keep[b]) ++b;
+            keep[b] = true;
+            schedule_prefetch_into(b, want[i].first, want[i].second, compute_stream);
+        }
+    }
+
     kernels::Expert prepare_prefill_wave(int layer_idx, int wave_idx, Stream compute_stream) {
         cuda::DeviceGuard dev_guard(cfg.device_id);
         prefill.stream = compute_stream;
-
-        int bank = -1;
-        for (int b = 0; b < 2; ++b) {
-            if (prefill.bank_layer[b] == layer_idx && prefill.bank_wave[b] == wave_idx) {
-                bank = b;
-                break;
-            }
-        }
-        if (bank < 0) {
-            const auto [next_layer, next_wave] = find_next_wave(layer_idx, wave_idx);
-            bank = (next_layer >= 0 && prefill.bank_layer[0] == next_layer &&
-                    prefill.bank_wave[0] == next_wave)
-                       ? 1
-                       : 0;
-            schedule_prefetch_into(bank, layer_idx, wave_idx, compute_stream);
-        }
+        if (bank_of(layer_idx, wave_idx) < 0) prefetch_waves(step_of(layer_idx, wave_idx), compute_stream);
+        const int bank = bank_of(layer_idx, wave_idx);
 
         prefill.ready_ev[bank].wait(compute_stream);
         const auto& lr = layers[static_cast<std::size_t>(layer_idx)];
@@ -857,22 +955,13 @@ struct SpillMoe::Impl {
     void finish_prefill_wave(int layer_idx, int wave_idx, Stream compute_stream) {
         cuda::DeviceGuard dev_guard(cfg.device_id);
         prefill.stream = compute_stream;
-        int bank = -1;
-        for (int b = 0; b < 2; ++b) {
-            if (prefill.bank_layer[b] == layer_idx && prefill.bank_wave[b] == wave_idx) {
-                bank = b;
-                break;
-            }
-        }
+        const int bank = bank_of(layer_idx, wave_idx);
         if (bank < 0) return;
         if (compute_stream != nullptr) {
             prefill.done_ev[bank].record(compute_stream);
             prefill.bank_done_recorded[bank] = true;
         }
-        const auto [next_layer, next_wave] = find_next_wave(layer_idx, wave_idx);
-        if (next_layer >= 0) {
-            schedule_prefetch_into(bank ^ 1, next_layer, next_wave, compute_stream);
-        }
+        prefetch_waves(next_step(step_of(layer_idx, wave_idx)), compute_stream);
     }
 
     std::size_t current_mapped_bytes() const noexcept {
@@ -1154,6 +1243,7 @@ kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
     auto& impl = *owner_->impl_;
     SEPPIA_CHECK(layer_index >= 0 && static_cast<std::size_t>(layer_index) < impl.layers.size(),
                  "SpillMoe::PrefillGuard::stage_layer: layer_index out of range");
+    impl.prefill.piece = layer_index == impl.prefill.active_layer ? impl.prefill.piece + 1 : 0;
     impl.prefill.active_layer = layer_index;
 
     const auto& lr = impl.layers[static_cast<std::size_t>(layer_index)];
@@ -1163,8 +1253,8 @@ kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
         st.staged_experts = impl.prepare_prefill_wave(layer_index, 0, compute_stream);
     } else {
         st.staged_experts = lr.desc.host_experts;
-        const int bank =
-            (impl.prefill.bank_layer[1] == layer_index && impl.prefill.bank_wave[1] == 0) ? 1 : 0;
+        st.is_reversed = (impl.prefill.piece & 1) != 0;
+        const int bank = std::max(0, impl.bank_of(layer_index, st.is_reversed ? waves - 1 : 0));
         st.staged_experts.w13 = impl.prefill.w13_buf[bank].data();
         st.staged_experts.w2 = impl.prefill.w2_buf[bank].data();
     }
@@ -1180,20 +1270,18 @@ kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
     return st;
 }
 
-void SpillMoe::PrefillGuard::prefetch_pass_start(Stream compute_stream) {
+void SpillMoe::PrefillGuard::prefetch_pass_start(int pieces, Stream compute_stream) {
     if (!is_staged_ || owner_ == nullptr || owner_->impl_ == nullptr) return;
     auto& impl = *owner_->impl_;
     if (impl.layers.empty()) return;
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
     impl.prefill.stream = compute_stream;
+    impl.prefill.pieces = std::max(1, pieces);
+    impl.prefill.active_layer = -1;
 
     const int first_layer = impl.find_first_non_drafter_layer(0);
     if (first_layer < 0) return;
-    impl.schedule_prefetch_into(0, first_layer, 0, compute_stream);
-    const auto [second_layer, second_wave] = impl.find_next_wave(first_layer, 0);
-    if (second_layer >= 0) {
-        impl.schedule_prefetch_into(1, second_layer, second_wave, compute_stream);
-    }
+    impl.prefetch_waves({first_layer, 0, 0}, compute_stream);
 }
 
 void SpillMoe::PrefillGuard::record_pe128(int layer_index, int tokens, const int32_t* ids_dev,
@@ -1245,6 +1333,20 @@ SpillMoe::~SpillMoe() noexcept {
     if (impl_ != nullptr) impl_->teardown();
 }
 
+std::optional<ExpertPoolPlan> split_pool_near_card(const NodeRows& split, int device_id) {
+    if (split.parts() < 2) return std::nullopt;
+    std::array<char, 32> bus{};
+    int near_card = -1;
+    if (cudaDeviceGetPCIBusId(bus.data(), static_cast<int>(bus.size()), device_id) == cudaSuccess) {
+        near_card = os::pci_device_numa_node(bus.data());
+    } else {
+        (void)cudaGetLastError();
+    }
+    const auto it = std::ranges::find(split.nodes, near_card);
+    const int part = it == split.nodes.end() ? 0 : static_cast<int>(it - split.nodes.begin());
+    return plan_split_expert_pool(split.cpus, split.end, part);
+}
+
 std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu::Facts& facts,
                                            Stream setup_stream, cuda::VmmReservoir* reservoir) {
     SEPPIA_CHECK(!cfg.layers.empty() && cfg.layers.size() <= 255u,
@@ -1264,14 +1366,15 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     const bool use_vmm = cfg.use_vmm && cuda::vmm_supported(cfg.device_id);
     impl.is_fallback_vmm = !use_vmm;
     impl.copy_stream = cuda::OwnedStream::create(false);
+    SEPPIA_CHECK(cfg.prefill_banks >= 2 && cfg.prefill_banks <= k_max_prefill_banks, "SpillMoe::create: bad number of prefill banks");
     impl.log_done_ev = cuda::Event::create();
     for (int i = 0; i < k_pinned_ring_slots; ++i) impl.ring_ev[i] = cuda::Event::create();
     for (int i = 0; i < k_promo_stage_slots; ++i) impl.promo_stage_ev[i] = cuda::Event::create();
-    for (int b = 0; b < 2; ++b) {
+    for (int b = 0; b < cfg.prefill_banks; ++b) {
         impl.prefill.ready_ev[b] = cuda::Event::create();
         impl.prefill.done_ev[b] = cuda::Event::create();
-        impl.prefill.io_stage_ev[b] = cuda::Event::create();
     }
+    for (cuda::Event& ev : impl.prefill.io_stage_ev) ev = cuda::Event::create();
 
     std::size_t max_unpinned_slab = 0;
     for (const SpillMoeLayerDesc& d : cfg.layers) {
@@ -1310,12 +1413,8 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
                      "SpillMoe::create: slot_weight must be positive finite");
         SEPPIA_CHECK(d.host_experts.w13 != nullptr && d.host_experts.w2 != nullptr,
                      "SpillMoe::create: host_experts pointers must be non-null");
-        SEPPIA_CHECK(d.host_experts.w13_format == kernels::ExpertFormat::mxfp4 &&
-                         d.host_experts.w2_format == kernels::ExpertFormat::mxfp4 &&
-                         d.host_experts.w13_layout == kernels::ExpertLayout::row_major &&
-                         (d.host_experts.w2_layout == kernels::ExpertLayout::row_major ||
-                          d.host_experts.w2_layout == kernels::ExpertLayout::mxfp4_col_g32),
-                     "SpillMoe::create: requires MXFP4 row_major or mxfp4_col_g32 experts");
+        SEPPIA_CHECK(can_compute_expert_rows(d.host_experts, d.shape),
+                     "SpillMoe::create: the CPUs have no loop for these experts");
         SEPPIA_CHECK(kernels::is_supported_moe_act_layout(d.host_experts.gate_up, d.shape.act),
                      "SpillMoe::create: unsupported gate_up / MoeAct combination");
         SEPPIA_CHECK(d.w13_stride_bytes > 0 && d.w2_stride_bytes > 0,
@@ -1432,7 +1531,9 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
         gpu_numa >= 0 ? os::numa_node_free_bytes(gpu_numa) : std::size_t{0};
     const bool gpu_numa_ok = gpu_numa >= 0 ? os::is_numa_node_allowed(gpu_numa) : false;
     const ExpertPoolPlan plan =
-        plan_expert_pool(topo, gpu_numa, total_host_expert_bytes, gpu_numa_free, gpu_numa_ok);
+        cfg.pool_plan ? *cfg.pool_plan
+                      : plan_expert_pool(topo, gpu_numa, total_host_expert_bytes, gpu_numa_free, gpu_numa_ok);
+    impl.server_cpus = plan.caller_cpu_set;
     impl.pool = std::make_unique<ExpertPool>(plan, impl.max_hidden, impl.max_inter,
                                              cfg.max_decode_rows, impl.max_top_k);
 
@@ -1475,7 +1576,7 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
         stage_w13 = std::max(stage_w13, checked::mul(off, lr.desc.w13_stride_bytes));
         stage_w2 = std::max(stage_w2, checked::mul(off, lr.desc.w2_stride_bytes));
     }
-    for (int b = 0; b < 2; ++b) {
+    for (int b = 0; cfg.use_staged_prefill && b < cfg.prefill_banks; ++b) {
         impl.prefill.w13_buf[b] = cuda::DeviceBuffer(stage_w13);
         impl.prefill.w2_buf[b] = cuda::DeviceBuffer(stage_w2);
     }
@@ -1611,7 +1712,7 @@ void SpillMoe::record_layer_merge(int layer_index, int rows, const int32_t* ids_
     }
 }
 
-void SpillMoe::after_graph_launch(Stream compute_stream) {
+void SpillMoe::after_graph_launch(Stream compute_stream, bool promote) {
     SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::after_graph_launch: null instance");
     Impl& impl = *impl_;
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
@@ -1627,6 +1728,7 @@ void SpillMoe::after_graph_launch(Stream compute_stream) {
                                compute_stream));
     impl.log_done_ev.record(compute_stream);
     impl.log_in_flight = true;
+    if (!promote) return;
 
     const std::size_t layer_count = impl.layers.size();
     for (std::size_t step = 0; step < layer_count; ++step) {
@@ -1661,7 +1763,384 @@ void SpillMoe::after_graph_launch(Stream compute_stream) {
     }
 }
 
-void SpillMoe::settle_accepted(int accepted_rows) {
+namespace {
+
+struct SpanPiece {
+    int pair = 0;
+    int pairs = 0;
+    int tile = 0;
+    int tiles = 0;
+};
+
+}  // namespace
+
+int SpillMoe::max_span_rows() const noexcept { return impl_ ? impl_->span.max_rows : 0; }
+const SpillSpanReport& SpillMoe::span_report() const noexcept { return impl_->span.report; }
+void SpillMoe::set_span_copies(int copies) noexcept { impl_->span.forced_copies = copies; }
+
+bool SpillMoe::supports_spans(const kernels::moe::LaunchPolicy& policy) const noexcept {
+    return impl_ != nullptr && !impl_->layers.empty() && std::ranges::all_of(impl_->layers, [&](const Impl::LayerRuntime& lr) {
+        // Prompts do not go through the drafter's layers.
+        return lr.desc.is_drafter_layer ||
+               (lr.desc.is_host_unpinned && kernels::moe::wgemm_mx_sm70_supported(lr.desc.host_experts, policy, lr.desc.shape));
+    });
+}
+
+void SpillMoe::prepare_spans(int max_rows, Stream stream) {
+    SEPPIA_CHECK(impl_ != nullptr && max_rows > 0, "SpillMoe::prepare_spans: invalid arguments");
+    Impl& impl = *impl_;
+    Impl::SpanState& sp = impl.span;
+    if (sp.max_rows == max_rows) return;
+    cuda::DeviceGuard dev_guard(impl.cfg.device_id);
+    const SpillMoeLayerDesc& d = impl.layers[0].desc;
+    for (const Impl::LayerRuntime& lr : impl.layers) {
+        if (lr.desc.is_drafter_layer) continue;
+        SEPPIA_CHECK(lr.desc.shape.hidden == d.shape.hidden && lr.desc.shape.inter == d.shape.inter &&
+                         lr.desc.shape.top_k == d.shape.top_k && lr.desc.shape.experts == d.shape.experts &&
+                         lr.desc.w13_stride_bytes == d.w13_stride_bytes && lr.desc.w2_stride_bytes == d.w2_stride_bytes &&
+                         lr.desc.is_host_unpinned,
+                     "SpillMoe::prepare_spans: layers of different shapes");
+    }
+    SEPPIA_CHECK(impl.promo_stage_count > k_span_copy_threads && d.shape.experts <= 4096,
+                 "SpillMoe::prepare_spans: no page-locked copy buffers");
+    const auto rows = static_cast<std::size_t>(max_rows), hidden = static_cast<std::size_t>(d.shape.hidden);
+    const auto top_k = static_cast<std::size_t>(d.shape.top_k);
+    const SpanLayout l(rows, hidden, static_cast<std::size_t>(d.shape.inter), top_k, d.w13_stride_bytes + d.w2_stride_bytes);
+    sp.max_rows = 0;
+    sp.dev = {};  // free the old ones first
+    sp.h_out = {};
+    for (cuda::PinnedHost* h : {&sp.h_x, &sp.h_ids, &sp.h_tiles, &sp.h_token, &sp.h_where}) *h = {};
+    sp.dev = cuda::DeviceBuffer(l.total);
+    auto* const base = static_cast<std::byte*>(sp.dev.data());
+    sp.x_f16 = reinterpret_cast<uint16_t*>(base + l.x_f16);
+    sp.x_scale = reinterpret_cast<float*>(base + l.x_scale);
+    sp.results = reinterpret_cast<float*>(base + l.results);
+    sp.act = reinterpret_cast<uint16_t*>(base + l.act);
+    sp.act_f16 = reinterpret_cast<uint16_t*>(base + l.act_f16);
+    sp.act_scale = reinterpret_cast<float*>(base + l.act_scale);
+    sp.tiles = reinterpret_cast<kernels::moe::TileDesc*>(base + l.tiles);
+    sp.token = reinterpret_cast<int32_t*>(base + l.token);
+    sp.same = reinterpret_cast<int32_t*>(base + l.same);
+    sp.where = reinterpret_cast<int32_t*>(base + l.where);
+    for (int b = 0; b < 2; ++b) {
+        sp.bank[static_cast<std::size_t>(b)] = base + l.bank[b];
+        sp.bank_ready[static_cast<std::size_t>(b)] = cuda::Event::create();
+        sp.bank_done[static_cast<std::size_t>(b)] = cuda::Event::create();
+    }
+    sp.max_card_pairs = static_cast<int>(rows * std::min<std::size_t>(top_k, k_span_card_pairs));
+    const auto pin = [](cuda::PinnedHost& to, std::size_t bytes) {
+        auto p = cuda::try_pin(bytes);
+        SEPPIA_CHECK(p.has_value(), "SpillMoe::prepare_spans: no page-locked memory");
+        to = std::move(*p);
+    };
+    pin(sp.h_x, rows * hidden * sizeof(uint16_t));
+    pin(sp.h_ids, rows * top_k * sizeof(int32_t));
+    pin(sp.h_tiles, SpanLayout::max_tiles(rows, top_k) * sizeof(kernels::moe::TileDesc));
+    pin(sp.h_token, static_cast<std::size_t>(sp.max_card_pairs) * sizeof(int32_t));
+    pin(sp.h_where, rows * top_k * sizeof(int32_t));
+    auto out = cuda::try_map(rows * top_k * hidden * sizeof(float));
+    SEPPIA_CHECK(out.has_value(), "SpillMoe::prepare_spans: no page-locked memory");
+    sp.h_out = std::move(*out);
+    std::vector<int32_t> same(k_span_piece_pairs);
+    std::iota(same.begin(), same.end(), 0);
+    CUDA_CHECK(cudaMemcpyAsync(sp.same, same.data(), same.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    cuda::sync_setup(stream);
+
+    // The CPUs with 1 and with 32 tokens per expert.
+    impl.wait_server_idle();
+    const auto measure = [&](int experts, int each) {
+        ExpertBatch b{};
+        b.host_expert = d.host_experts;
+        b.shape = d.shape;
+        b.w13_stride_bytes = d.w13_stride_bytes;
+        b.w2_stride_bytes = d.w2_stride_bytes;
+        b.rows = std::min(max_rows, 32);
+        b.x_bf16 = reinterpret_cast<const uint16_t*>(sp.h_x.data());
+        b.out = static_cast<float*>(sp.h_out.data());
+        experts = std::min({experts, d.shape.experts, static_cast<int>(rows * top_k) / each});
+        std::vector<int32_t> list(static_cast<std::size_t>(experts)), begin(1, 0), row;
+        std::iota(list.begin(), list.end(), 0);
+        for (int e = 0; e < experts; ++e) {
+            for (int i = 0; i < each; ++i) row.push_back(i % b.rows);
+            begin.push_back(static_cast<int32_t>(row.size()));
+        }
+        b.experts = list;
+        b.pair_begin = begin;
+        b.pair_row = row;
+        double best = 1e9;
+        for (int rep = 0; rep < 3; ++rep) {
+            impl.submit_batch(b);
+            impl.wait_batch();
+            impl.check_server_error();
+            best = std::min(best, impl.batch_s);
+        }
+        return best / experts;
+    };
+    std::memset(sp.h_x.data(), 0, rows * hidden * sizeof(uint16_t));
+    const double one = measure(192, 1), many = measure(24, 32);
+    sp.cpu_pair_s = std::max(1e-6, (many - one) / 31.0);
+    sp.cpu_expert_s = std::max(0.0, one - sp.cpu_pair_s);
+    sp.copy_s = static_cast<double>(d.w13_stride_bytes + d.w2_stride_bytes) / (impl.measured_pcie_gbps * 1e9);
+    sp.max_rows = max_rows;
+    char msg[200];
+    std::snprintf(msg, sizeof(msg), "spill_moe: spans of %d tokens; an expert takes %.2f ms to copy, the CPUs %.0f us and %.1f us per token",
+                  max_rows, sp.copy_s * 1e3, sp.cpu_expert_s * 1e6, sp.cpu_pair_s * 1e6);
+    log::info(msg);
+}
+
+void SpillMoe::run_span(const SpillSpan& s, const kernels::moe::LaunchPolicy& policy, Stream stream) {
+    SEPPIA_CHECK(impl_ != nullptr && s.rows > 0 && s.rows <= impl_->span.max_rows && s.layer_index >= 0 &&
+                     static_cast<std::size_t>(s.layer_index) < impl_->layers.size() && s.x_bf16 != nullptr && s.ids != nullptr &&
+                     s.wts != nullptr && s.out_bf16 != nullptr,
+                 "SpillMoe::run_span: invalid arguments");
+    Impl& impl = *impl_;
+    Impl::SpanState& sp = impl.span;
+    Impl::LayerRuntime& lr = impl.layers[static_cast<std::size_t>(s.layer_index)];
+    const SpillMoeLayerDesc& d = lr.desc;
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const auto since = [&](auto t) { return std::chrono::duration<double>(now() - t).count(); };
+    impl.check_server_error();
+    cuda::DeviceGuard dev_guard(impl.cfg.device_id);
+    const auto hidden = static_cast<std::size_t>(d.shape.hidden);
+    const std::size_t pairs = static_cast<std::size_t>(s.rows) * static_cast<std::size_t>(d.shape.top_k);
+    CUDA_CHECK(cudaMemcpyAsync(sp.h_ids.data(), s.ids, pairs * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(sp.h_x.data(), s.x_bf16, static_cast<std::size_t>(s.rows) * hidden * sizeof(uint16_t),
+                               cudaMemcpyDeviceToHost, stream));
+    cuda::sync_download(stream);  // also: nothing on the card still reads the buffers of the span before
+    cuda::sync_download(impl.copy_stream.get());
+    const auto t0 = now();
+    sp.report = {};
+
+    // Who computes what. Everything here depends on the ids, the cache and the speeds measured at start only.
+    const auto* const ids = reinterpret_cast<const int32_t*>(sp.h_ids.data());
+    const auto n_experts = static_cast<std::size_t>(d.shape.experts);
+    std::vector<int32_t> count(n_experts, 0);
+    for (std::size_t p = 0; p < pairs; ++p) {
+        if (ids[p] >= 0 && ids[p] < d.shape.experts) ++count[static_cast<std::size_t>(ids[p])];
+    }
+    const std::span<const int32_t> slot = lr.lru.expert_to_slot();
+    std::vector<int32_t> card, rest;
+    const auto many = [&](int32_t e) { return count[static_cast<std::size_t>(e)]; };
+    const auto by_count = [&](int32_t a, int32_t b) { return many(a) > many(b); };
+    for (int32_t e = 0; e < d.shape.experts; ++e) {
+        if (many(e) > 0) (slot[static_cast<std::size_t>(e)] >= 0 ? card : rest).push_back(e);
+    }
+    std::ranges::stable_sort(card, by_count);
+    int card_pairs = 0;
+    std::size_t hits = 0;
+    while (hits < card.size() && card_pairs + many(card[hits]) <= sp.max_card_pairs) card_pairs += many(card[hits++]);
+    rest.insert(rest.end(), card.begin() + static_cast<std::ptrdiff_t>(hits), card.end());
+    card.resize(hits);
+    std::ranges::stable_sort(rest, by_count);
+    sp.report.hit_pairs = card_pairs;
+    double cpu_s = 0.0;
+    const auto cost = [&](int32_t e) { return sp.cpu_expert_s + sp.cpu_pair_s * many(e); };
+    for (const int32_t e : rest) cpu_s += cost(e);
+    std::size_t copies = 0;
+    for (; copies < rest.size() && card_pairs + many(rest[copies]) <= sp.max_card_pairs; ++copies) {
+        const double left = cpu_s - cost(rest[copies]);
+        if (sp.forced_copies >= 0 ? static_cast<int>(copies) >= sp.forced_copies
+                                  : std::max(left, static_cast<double>(copies + 1) * sp.copy_s) >= cpu_s) {
+            break;
+        }
+        cpu_s = left;
+        card_pairs += many(rest[copies]);
+    }
+    card.insert(card.end(), rest.begin(), rest.begin() + static_cast<std::ptrdiff_t>(copies));
+    sp.report.copied_experts = static_cast<int>(copies);
+    sp.report.copied_pairs = card_pairs - sp.report.hit_pairs;
+
+    // Pairs by expert, and where the result of each will be.
+    std::vector<int32_t> cpu(rest.begin() + static_cast<std::ptrdiff_t>(copies), rest.end()), cpu_begin(1, 0), next(n_experts, 0);
+    std::vector<uint8_t> on_cpu(n_experts, 0);
+    int at = 0;
+    for (const int32_t e : card) {
+        next[static_cast<std::size_t>(e)] = at;
+        at += many(e);
+    }
+    at = 0;
+    for (const int32_t e : cpu) {
+        next[static_cast<std::size_t>(e)] = at;
+        on_cpu[static_cast<std::size_t>(e)] = 1;
+        at += many(e);
+        cpu_begin.push_back(at);
+    }
+    sp.report.cpu_pairs = at;
+    std::vector<int32_t> cpu_row(static_cast<std::size_t>(at));
+    auto* const h_token = reinterpret_cast<int32_t*>(sp.h_token.data());
+    auto* const h_where = reinterpret_cast<int32_t*>(sp.h_where.data());
+    for (std::size_t p = 0; p < pairs; ++p) {
+        if (ids[p] < 0 || ids[p] >= d.shape.experts) {
+            h_where[p] = kernels::moe::k_span_none;
+            continue;
+        }
+        const auto e = static_cast<std::size_t>(ids[p]);
+        const int32_t to = next[e]++, token = static_cast<int32_t>(p / static_cast<std::size_t>(d.shape.top_k));
+        h_where[p] = on_cpu[e] != 0 ? ~to : to;
+        (on_cpu[e] != 0 ? cpu_row.data() : h_token)[to] = token;
+    }
+
+    ExpertBatch batch{};
+    batch.host_expert = d.host_experts;
+    batch.shape = d.shape;
+    batch.w13_stride_bytes = d.w13_stride_bytes;
+    batch.w2_stride_bytes = d.w2_stride_bytes;
+    batch.rows = s.rows;
+    batch.x_bf16 = reinterpret_cast<const uint16_t*>(sp.h_x.data());
+    batch.experts = cpu;
+    batch.pair_begin = cpu_begin;
+    batch.pair_row = cpu_row;
+    batch.out = static_cast<float*>(sp.h_out.data());
+    batch.cancel = &impl.batch_cancel;
+    struct CpuGuard {  // the CPUs read the lists above
+        Impl& impl;
+        ~CpuGuard() noexcept {
+            impl.batch_cancel.store(true, std::memory_order_release);
+            impl.wait_batch();
+        }
+    };
+    impl.batch_cancel.store(false, std::memory_order_release);
+    impl.submit_batch(batch);
+    CpuGuard cpu_guard{impl};
+
+    // Launches: the cached experts first, then every bank of copied ones.
+    auto* const h_tiles = reinterpret_cast<kernels::moe::TileDesc*>(sp.h_tiles.data());
+    int n_tiles = 0, pair = 0;
+    const auto cut = [&](std::size_t first, std::size_t last, auto place) {
+        std::vector<SpanPiece> pieces;
+        for (std::size_t i = first; i < last; ++i) {
+            for (int left = many(card[i]); left > 0;) {
+                if (pieces.empty() || pieces.back().pairs == k_span_piece_pairs) pieces.push_back({pair, 0, n_tiles, 0});
+                SpanPiece& q = pieces.back();
+                const int n = std::min({left, k_span_tile_pairs, k_span_piece_pairs - q.pairs});
+                h_tiles[n_tiles++] = {place(i), q.pairs, n, 0};
+                ++q.tiles;
+                q.pairs += n;
+                pair += n;
+                left -= n;
+            }
+        }
+        return pieces;
+    };
+    const std::vector<SpanPiece> hit_pieces = cut(0, hits, [&](std::size_t i) { return slot[static_cast<std::size_t>(card[i])]; });
+    std::vector<std::vector<SpanPiece>> bank_pieces;
+    for (std::size_t b = hits; b < card.size(); b += k_span_bank) {
+        bank_pieces.push_back(cut(b, std::min(card.size(), b + k_span_bank), [&](std::size_t i) { return static_cast<int32_t>(i - b); }));
+    }
+    const auto up = [&](void* to, const void* from, std::size_t bytes) {
+        if (bytes > 0) CUDA_CHECK(cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice, stream));
+    };
+    up(sp.tiles, h_tiles, static_cast<std::size_t>(n_tiles) * sizeof(kernels::moe::TileDesc));
+    up(sp.token, h_token, static_cast<std::size_t>(card_pairs) * sizeof(int32_t));
+    up(sp.where, h_where, pairs * sizeof(int32_t));
+    kernels::moe::quantize_f16(s.x_bf16, s.rows, d.shape.hidden, sp.x_f16, sp.x_scale, stream);
+    const auto launch = [&](const std::vector<SpanPiece>& pieces, const void* w13, const void* w2) {
+        kernels::Expert ex = d.host_experts;
+        ex.w13 = w13;
+        ex.w2 = w2;
+        for (const SpanPiece& q : pieces) {
+            kernels::moe::RouteWork w{};
+            w.shape = d.shape;
+            w.tiles = sp.tiles + q.tile;
+            w.pair_token = sp.token + q.pair;
+            w.pair_dst = sp.same;
+            kernels::moe::wgemm_gate_up_mx_sm70(ex, sp.x_f16, sp.x_scale, w, q.tiles, sp.act, policy, stream);
+            kernels::moe::quantize_f16(sp.act, q.pairs, d.shape.inter, sp.act_f16, sp.act_scale, stream);
+            kernels::moe::wgemm_down_mx_sm70(ex, sp.act_f16, sp.act_scale, w, q.tiles,
+                                             sp.results + static_cast<std::size_t>(q.pair) * hidden, policy, stream);
+        }
+    };
+    launch(hit_pieces, lr.w13_heap.base(), lr.w2_heap.base());
+
+    if (copies > 0) {
+        // Threads fill the page-locked buffers in turn; this one sends them on.
+        const std::size_t stages = static_cast<std::size_t>(impl.promo_stage_count);
+        std::vector<std::atomic<uint8_t>> filled(copies), sent(copies);
+        std::atomic<std::size_t> next_copy{0};
+        std::atomic<bool> stop{false};
+        std::exception_ptr copy_err;
+        std::mutex copy_mu;
+        const auto wait_for = [&](const std::atomic<uint8_t>& flag) {
+            while (flag.load(std::memory_order_acquire) == 0 && !stop.load(std::memory_order_acquire)) std::this_thread::yield();
+        };
+        std::vector<std::thread> threads;
+        struct Join {
+            std::atomic<bool>& stop;
+            std::vector<std::thread>& threads;
+            ~Join() noexcept {
+                stop.store(true, std::memory_order_release);
+                for (std::thread& t : threads) t.join();
+            }
+        } join{stop, threads};
+        const auto fill = [&]() noexcept {
+            try {
+                cuda::DeviceGuard guard(impl.cfg.device_id);
+                for (std::size_t i = next_copy++; i < copies; i = next_copy++) {
+                    if (i >= stages) {
+                        wait_for(sent[i - stages]);
+                        if (stop.load(std::memory_order_acquire)) return;
+                        cuda::sync_stage(impl.promo_stage_ev[i % stages]);
+                    }
+                    const auto e = static_cast<std::size_t>(card[hits + i]);
+                    std::byte* const to = impl.promo_stage_host[i % stages].data();
+                    std::memcpy(to, static_cast<const std::byte*>(d.host_experts.w13) + e * d.w13_stride_bytes, d.w13_stride_bytes);
+                    std::memcpy(to + d.w13_stride_bytes, static_cast<const std::byte*>(d.host_experts.w2) + e * d.w2_stride_bytes, d.w2_stride_bytes);
+                    filled[i].store(1, std::memory_order_release);
+                }
+            } catch (...) {
+                std::lock_guard lk(copy_mu);
+                if (!copy_err) copy_err = std::current_exception();
+                stop.store(true, std::memory_order_release);
+            }
+        };
+        for (int t = 0; t < std::min(k_span_copy_threads, static_cast<int>(copies)); ++t) threads.emplace_back(fill);
+        const Stream copy = impl.copy_stream.get();
+        for (std::size_t k = 0; k < bank_pieces.size(); ++k) {
+            const std::size_t b = k & 1u;
+            if (k >= 2) sp.bank_done[b].wait(copy);
+            std::byte* const w13 = sp.bank[b];
+            std::byte* const w2 = w13 + k_span_bank * d.w13_stride_bytes;
+            for (std::size_t j = 0; j < k_span_bank && k * k_span_bank + j < copies; ++j) {
+                const std::size_t i = k * k_span_bank + j;
+                wait_for(filled[i]);
+                if (stop.load(std::memory_order_acquire)) {
+                    std::lock_guard lk(copy_mu);
+                    if (copy_err) std::rethrow_exception(copy_err);
+                }
+                const std::byte* const from = impl.promo_stage_host[i % stages].data();
+                CUDA_CHECK(cudaMemcpyAsync(w13 + j * d.w13_stride_bytes, from, d.w13_stride_bytes, cudaMemcpyHostToDevice, copy));
+                CUDA_CHECK(cudaMemcpyAsync(w2 + j * d.w2_stride_bytes, from + d.w13_stride_bytes, d.w2_stride_bytes, cudaMemcpyHostToDevice, copy));
+                impl.promo_stage_ev[i % stages].record(copy);
+                impl.promo_stage_used[i % stages] = true;
+                sent[i].store(1, std::memory_order_release);
+            }
+            sp.bank_ready[b].record(copy);
+            sp.bank_ready[b].wait(stream);
+            launch(bank_pieces[k], w13, w2);
+            sp.bank_done[b].record(stream);
+        }
+    }
+    sp.report.card_s = since(t0);
+    impl.wait_batch();
+    impl.check_server_error();
+    sp.report.cpu_s = cpu.empty() ? 0.0 : impl.batch_s;
+    kernels::moe::SpanSumArgs sum{};
+    sum.rows = s.rows;
+    sum.top_k = d.shape.top_k;
+    sum.hidden = d.shape.hidden;
+    sum.where = sp.where;
+    sum.wts = s.wts;
+    sum.card = sp.results;
+    sum.host = static_cast<const float*>(sp.h_out.device_ptr());
+    sum.out_bf16 = s.out_bf16;
+    kernels::moe::launch_span_sum(sum, stream);
+    sp.report.total_s = since(t0);
+    impl.stat_hits.fetch_add(static_cast<uint64_t>(sp.report.hit_pairs), std::memory_order_relaxed);
+    impl.stat_misses.fetch_add(static_cast<uint64_t>(sp.report.copied_pairs + sp.report.cpu_pairs), std::memory_order_relaxed);
+    impl.stat_cpu_misses.fetch_add(static_cast<uint64_t>(sp.report.cpu_pairs), std::memory_order_relaxed);
+}
+
+void SpillMoe::settle_accepted(int accepted_rows, int drafter_rows) {
     SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::settle_accepted: null instance");
     Impl& impl = *impl_;
 
@@ -1673,13 +2152,14 @@ void SpillMoe::settle_accepted(int accepted_rows) {
     impl.check_server_error();
 
     const int rows = std::clamp(accepted_rows, 0, impl.cfg.max_decode_rows);
+    const int draft_rows = drafter_rows < 0 ? std::min(rows, 1) : std::min(drafter_rows, impl.cfg.max_decode_rows);
     const auto* h_log = reinterpret_cast<const int32_t*>(impl.h_log_all.data());
     uint64_t win_hits = 0;
     uint64_t win_misses = 0;
 
     for (std::size_t i = 0; i < impl.layers.size(); ++i) {
         Impl::LayerRuntime& lr = impl.layers[i];
-        const int eff_rows = lr.desc.is_drafter_layer ? std::min(rows, 1) : rows;
+        const int eff_rows = lr.desc.is_drafter_layer ? draft_rows : rows;
         const std::size_t pairs =
             static_cast<std::size_t>(eff_rows) * static_cast<std::size_t>(lr.desc.shape.top_k);
         const std::span<const int32_t> ids(h_log + lr.log_offset, pairs);
@@ -1718,6 +2198,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
                                                std::size_t per_token_state_bytes) {
     SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::begin_prefill: null instance");
     Impl& impl = *impl_;
+    if (!impl.cfg.use_staged_prefill) return PrefillGuard(this, compute_stream, false);
     impl.check_server_error();
     if (prompt_tokens <= impl.crossover_tokens || impl.prefill.active) {
         return PrefillGuard(this, compute_stream, false);
@@ -1838,6 +2319,8 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
         }
     }
     impl.prefill.active_layer = -1;
+    impl.prefill.pieces = 1;
+    impl.prefill.piece = 0;
     impl.prefill.pe128_tokens.assign(impl.layers.size(), 0);
     impl.prefill.pe128_cursor.assign(impl.layers.size(), 0);
     impl.prefill.active = true;
@@ -1885,13 +2368,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
     cuda::sync_setup(impl.copy_stream.get());
 
     const int first_layer = impl.find_first_non_drafter_layer(0);
-    if (first_layer >= 0) {
-        impl.prefetch_prefill_bank(0, first_layer, 0);
-        const auto [second_layer, second_wave] = impl.find_next_wave(first_layer, 0);
-        if (second_layer >= 0) {
-            impl.prefetch_prefill_bank(1, second_layer, second_wave);
-        }
-    }
+    if (first_layer >= 0) impl.prefetch_waves({first_layer, 0, 0}, nullptr);
     return guard;
 }
 
@@ -1979,6 +2456,13 @@ model::MoeCacheView SpillMoe::cache_view(bool startup) {
 
 void SpillMoe::fence_lending() {
     impl_->check_server_error();
+    // Its thread leaves an open window only when told to, and a drafter's step may leave one open that nobody settles.
+    // The card first: it may still wait for an answer.
+    if (impl_->window_active.load(std::memory_order_acquire)) {
+        cuda::sync_setup(impl_->bound_compute_stream);
+        impl_->window_active.store(false, std::memory_order_release);
+        impl_->check_server_error();
+    }
     impl_->wait_server_idle();
     cuda::sync_setup(impl_->copy_stream.get());
 }

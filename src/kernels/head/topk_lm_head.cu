@@ -8,6 +8,7 @@
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/topk.cuh"
+#include "kernels/dense/s8tc_sm70.h"
 #include "kernels/dense/s8tc_tiles.cuh"
 #include "kernels/dense/weight_tile.cuh"
 #include "kernels/dense/weight_tile_dp4a.cuh"
@@ -903,6 +904,62 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
     }
 }
 
+// topk_stage2_kernel in short code, for the V100: there it runs once per drafted token and most of its time is fetching code.
+__global__ void __launch_bounds__(1024, 1)
+topk_stage2_sm70_kernel(const float* __restrict__ stage_vals, const int32_t* __restrict__ stage_ids,
+                        const int32_t* __restrict__ row_map, int num_chunks, int top_k, float output_multiplier,
+                        float pre_softcap, int32_t* __restrict__ cand_ids_out, float* __restrict__ unary_logits_out) {
+    using namespace seppia::kernels::common;
+    constexpr int k_warps = 32, k_ahead = 4;
+    __shared__ uint64_t sm_key[k_warps][32];
+    const int row = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int total = num_chunks * top_k;
+    const std::size_t at = static_cast<std::size_t>(row) * total;
+    const uint64_t none = rank_key(-INFINITY, k_no_id);
+    uint64_t best = none;
+#pragma unroll 1
+    for (int base = tid; base - lane < total; base += k_ahead * k_warps * 32) {
+        float v[k_ahead];
+        int32_t id[k_ahead];
+#pragma unroll
+        for (int i = 0; i < k_ahead; ++i) {
+            const int e = base + i * k_warps * 32;
+            v[i] = e < total ? __ldg(stage_vals + at + e) : -INFINITY;
+            id[i] = e < total ? __ldg(stage_ids + at + e) : k_no_id;
+        }
+#pragma unroll 1
+        for (int i = 0; i < k_ahead; ++i) {
+            uint64_t key = id[0] != k_no_id && v[0] == v[0] ? rank_key(v[0], id[0]) : none;  // NaN never wins
+#pragma unroll
+            for (int j = 1; j < k_ahead; ++j) v[j - 1] = v[j], id[j - 1] = id[j];
+            if (!__any_sync(0xFFFFFFFFu, key > none)) continue;
+            key = sort_warp(key, lane);
+            best = merge_warp(best, __shfl_xor_sync(0xFFFFFFFFu, key, 31), lane);
+        }
+    }
+    sm_key[warp][lane] = best;
+#pragma unroll 1
+    for (int step = k_warps / 2; step > 0; step >>= 1) {
+        __syncthreads();
+        if (warp < step) {
+            best = merge_warp(best, sm_key[warp + step][31 - lane], lane);
+            sm_key[warp][lane] = best;
+        }
+    }
+    if (tid >= top_k) return;
+    float v = key_value(best) * output_multiplier;
+    if (pre_softcap > 0.0f) v = pre_softcap * tanhf(v / pre_softcap);
+    int32_t id = key_id(best);
+    if (id == k_no_id || id < 0) {
+        id = 0;
+    } else if (row_map != nullptr) {
+        id = max(0, seppia::kernels::ld_ro_weight_i32(row_map + id));
+    }
+    const std::size_t to = static_cast<std::size_t>(row) * top_k + tid;
+    cand_ids_out[to] = id;
+    unary_logits_out[to] = v;
+}
+
 template <int MM, int Chunks, bool Gather>
 void launch_q6k_topk_cpasync_g(dim3 grid, cudaStream_t stream, const uint8_t* w_bytes,
                                const int32_t* row_map, int k, int valid_vocab, int top_k,
@@ -1001,6 +1058,11 @@ void q6k_lm_head_topk(const void* x_bf16, int m, int k, const weights::Dense& w,
     const auto* w_bytes = static_cast<const uint8_t*>(w.data);
     const bool aligned16 = (reinterpret_cast<std::uintptr_t>(w_bytes) & 15u) == 0u;
     const bool is_s8tc = (w.layout == weights::DenseLayout::s8tc_16x32);
+    if (is_s8tc && w.row_map == nullptr &&
+        seppia::kernels::dense::detail::s8tc_sm70_q6k_topk(w_bytes, k, valid_vocab, m, top_k, n_blocks, q8_qs_ws, q8_d_ws,
+                                                           stage_vals, stage_ids, stream)) {
+        return;
+    }
     for (int m_off = 0; m_off < m; m_off += 8) {
         const int chunk = std::min(8, m - m_off);
         const int32_t* qs_p = q8_qs_ws + static_cast<std::size_t>(m_off) * nblocks * 8u;
@@ -1056,6 +1118,12 @@ void topk_merge(const float* stage_vals, const int32_t* stage_ids, int rows, int
                  "head::topk_merge: null pointer");
     SEPPIA_CHECK(num_chunks >= 1 && top_k >= 1 && top_k <= k_topk_max_k,
                  "head::topk_merge: invalid shape");
+    if (seppia::kernels::dense::detail::is_sm70_device()) {
+        topk_stage2_sm70_kernel<<<rows, 1024, 0, static_cast<cudaStream_t>(stream)>>>(
+            stage_vals, stage_ids, row_map, num_chunks, top_k, output_multiplier, pre_softcap, cand_ids_out, unary_logits_out);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     CUDA_CHECK(pdl_launch(topk_stage2_kernel, dim3(static_cast<unsigned>(rows)), dim3(512), 0,
                           stream, pdl_device_enabled(), stage_vals, stage_ids, row_map, num_chunks,
                           top_k, output_multiplier, pre_softcap, cand_ids_out, unary_logits_out,

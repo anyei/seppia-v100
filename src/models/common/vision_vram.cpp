@@ -8,12 +8,13 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace seppia::models {
 namespace {
 
-std::optional<std::size_t> query_free_vram(const VisionVramReclaimContext& ctx) noexcept {
+std::optional<std::size_t> query_free_vram(const VisionVramReclaimContext& ctx, std::size_t need_bytes) noexcept {
     if (ctx.query_free_vram_bytes) {
         try {
             return ctx.query_free_vram_bytes();
@@ -23,7 +24,15 @@ std::optional<std::size_t> query_free_vram(const VisionVramReclaimContext& ctx) 
     }
     const auto vram_info = cuda::try_device_vram_info();
     if (!vram_info) return std::nullopt;
-    return vram_info->free_bytes;
+    if (ctx.required_floor) return vram_info->free_bytes;
+    // Without a limit of the user's the ledger still keeps a floor free and refuses what goes below it: that part is not available.
+    // The driver rounds buffers up to 2 MiB; the need is the sum of their exact sizes.
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) return vram_info->free_bytes;
+    const auto limit = cuda::memory_ledger().inspect({gpu::ResourceKind::device, device});
+    const std::size_t kept = vision_host::sum(limit ? limit->account.floor_bytes : 0,
+                                              (std::size_t{4} << 20) + std::min(need_bytes, std::size_t{64} << 20));
+    return vram_info->free_bytes > kept ? vram_info->free_bytes - kept : 0;
 }
 
 }  // namespace
@@ -70,7 +79,7 @@ VisionVramGuard VisionVramGuard::acquire(const VisionVramReclaimContext& ctx,
     bool scratch_released = false;
     bool spill_borrowed = false;
     for (;;) {
-        const auto free_now = query_free_vram(ctx);
+        const auto free_now = query_free_vram(ctx, need_bytes);
         const std::size_t reservoir_bytes =
             (!reservoir_cleared && ctx.reservoir != nullptr) ? ctx.reservoir->cached_bytes() : 0;
         const bool can_release_scratch =

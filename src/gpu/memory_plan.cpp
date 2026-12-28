@@ -626,7 +626,7 @@ ExpertPlacement place_experts(const Snapshot& snapshot, std::span<const DeviceSn
             fixed.mapped_bytes = add(fixed.mapped_bytes, all_experts_bytes);
         } else {
             const auto ram_need_bytes = [&](int slot_count) {
-                return layer.measure_tier
+                return layer.measure_tier && !is_hybrid
                            ? layer.measure_tier(layer, floor_slots, slot_count,
                                                 placement.granularity_bytes, host.page_bytes)
                                  .pinned_bytes
@@ -679,7 +679,7 @@ Inventory measure_inventory(const ExpertPlacement& placement, const ModelFootpri
         const int fetch_slots = layer_plan.fetch_scratch_slots;
 
         const auto device_bytes_for = [&](int slot_count) {
-            if (layer.measure_tier) {
+            if (layer.measure_tier && placement.mode != SpillMode::hybrid) {
                 const TierBytes tier = layer.measure_tier(
                     layer, slot_count, layer_plan.ram_slots, placement.granularity_bytes, page_bytes);
                 inventory.stage_bytes = std::max(inventory.stage_bytes, tier.shared_stage_bytes);
@@ -752,6 +752,7 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
                            int prefill_chunk_tokens, AcceptsFn&& accepts, bool prepare_only) {
     if (limits.max_slots < 1 || limits.max_slots > 64 || limits.checkpoint_slots < 0 ||
         limits.target_active_slots < 1 || limits.target_checkpoint_slots < 0 ||
+        limits.protected_checkpoint_slots < 0 ||
         limits.max_neural_slots < 0 || limits.max_suffix_slots < 0 ||
         plan.kv_initial_mapped_pages < 1 ||
         plan.kv_initial_mapped_pages > plan.kv_reserved_pages || plan.fitted_ctx_tokens < 1 ||
@@ -811,7 +812,8 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
     };
 
     maximize(&PoolConfig::max_slots, active_cap);
-    maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, 1));
+    // With every expert on the card more users come first; only a cache of experts would take all that is left.
+    maximize(&PoolConfig::checkpoint_slots, std::min(checkpoint_cap, plan.has_spilled_experts ? limits.protected_checkpoint_slots : 1));
     const int draft_slots = limits.use_multi_slot_spec ? pool.max_slots : 1;
     if (draft_slots > 1 && (max_neural_slots > 0 || max_suffix_slots > 0)) {
         maximize(&PoolConfig::max_spec_verify_rows, max_verify_rows);
@@ -1098,10 +1100,19 @@ struct PlannerState {
                 return false;
             }
             const int protected_slots = std::min(active_target, pool_candidate.max_slots);
+            // CPU experts take at most hybrid_max_decode_rows rows, and with spilled experts the engine never checks more drafts at once
+            // (spec/policy.h). More rows must not make reading missing experts over the bus the better choice.
+            const int row_cap = request.pool_limits ? request.pool_limits->hybrid_max_decode_rows : 0;
+            const int compared_rows = plan.has_spilled_experts && row_cap > 0
+                                          ? std::min(pool_candidate.max_spec_verify_rows, row_cap)
+                                          : pool_candidate.max_spec_verify_rows;
+            // Saved states asked for by number weigh against the size of an expert cache, never against having every expert on the card.
+            const int wanted_states = request.pool_limits ? request.pool_limits->protected_checkpoint_slots : 1;
+            const int compared_states = plan.has_spilled_experts ? std::min(wanted_states, pool_candidate.checkpoint_slots) : wanted_states;
             choice.preference.protected_work = {pool_candidate.prefill_chunk_tokens,
                                                 protected_slots,
-                                                std::min(1, pool_candidate.checkpoint_slots),
-                                                pool_candidate.max_spec_verify_rows,
+                                                compared_states,
+                                                compared_rows,
                                                 std::min(protected_slots, pool_candidate.neural_slots),
                                                 std::min(protected_slots, pool_candidate.suffix_slots),
                                                 pool_candidate.initial_kv_pages};

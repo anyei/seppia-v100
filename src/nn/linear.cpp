@@ -5,6 +5,8 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/dense/dense.h"
+#include "kernels/dense/q8_gemm_sm70.h"
+#include "kernels/moe/moe.h"
 #include "kernels/norm/norm.h"
 #include "nn/nn_internal.h"
 
@@ -139,7 +141,7 @@ bool is_unexpected_dequant_fallback(const weights::Dense& w, int step,
     const bool expect_prefill_fast =
         (facts.has_fp8 && step >= 64 && w.rows >= 64 && w.cols >= 256 && (w.cols % 16) == 0 &&
          (w.format == weights::DenseFormat::fp8 || supports_row_dequant_8bit_format(w))) ||
-        (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(w));
+        (facts.cc_major >= 7 && step >= 128 && can_w8a8_linear(w));
     return step <= kernels::dense::k_max_decode_m ||
            (facts.has_block_scaled_mma && is_block_scaled_fmt) || expect_prefill_fast ||
            w.row_map != nullptr;
@@ -246,7 +248,9 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     const bool reuse_nvfp4 = has_prefill_act && prefill_act->kind == QuantActKind::nvfp4;
     const bool reuse_fp8 = has_prefill_act && prefill_act->kind == QuantActKind::fp8;
     const bool reuse_int8 = has_prefill_act && prefill_act->kind == QuantActKind::int8;
-    const bool reuse_q8_tc = has_prefill_act && prefill_act->kind == QuantActKind::q8_tc;
+    // Tiles on a V100 take this path with f16 activations: they cannot use int8 ones made for another matrix.
+    const bool reuse_q8_tc = has_prefill_act && prefill_act->kind == QuantActKind::q8_tc &&
+                             kernels::dense::supports_q8_tc_gemm_shape(lin.w, facts);
     const bool small_needs_sum = use_small_q8 && kernels::dense::q8_1_needs_sum(lin.w.format);
     const bool reuse_small_q8 = has_prefill_act && prefill_act->kind == QuantActKind::q8_small &&
                                 (!small_needs_sum || prefill_act->has_sum);
@@ -413,7 +417,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         if (c.is_measuring()) {
             if (use_q8_tc && !reuse_q8_tc) {
                 auto q_sc = c.scope();
-                (void)c.alloc<int8_t>(n, in_cols);
+                (void)c.alloc<uint16_t>(n, in_cols);  // enough for f16 or int8
                 (void)c.alloc<float>(n, in_cols / 32);
             }
             if (use_w8a8 && !reuse_int8) {
@@ -564,6 +568,14 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             kernels::dense::gemv_bf16_wide(in.data, n, in_cols, lin.w, gemm_dst.data, facts, paths,
                                            c.stream);
             gemm_done = true;
+        } else if (use_q8_tc && !reuse_q8_tc && kernels::dense::q8_gemm_sm70_supported(lin.w, facts)) {
+            require_bf16_source();
+            auto q_sc = c.scope();
+            auto x_f16 = c.alloc<uint16_t>(n, in_cols);
+            auto x_scale = c.alloc<float>(n, 1);
+            kernels::moe::quantize_f16(reinterpret_cast<const uint16_t*>(in.data), n, in_cols, x_f16.data, x_scale.data, c.stream);
+            kernels::dense::q8_gemm_sm70(x_f16.data, x_scale.data, n, lin.w, reinterpret_cast<uint16_t*>(gemm_dst.data), out_cols, c.stream);
+            gemm_done = true;
         } else if (use_q8_tc) {
             auto q_sc = c.scope();
             auto x_i8 = reuse_q8_tc ? Tensor<int8_t>{} : c.alloc<int8_t>(n, in_cols);
@@ -705,7 +717,7 @@ LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts&
         }
         mw = &measure_probe;
     }
-    if (prefill_act != nullptr && prefill_act->kind == QuantActKind::int8 && facts.cc_major >= 8 &&
+    if (prefill_act != nullptr && prefill_act->kind == QuantActKind::int8 && facts.cc_major >= 7 &&
         mw->format == weights::DenseFormat::int8 &&
         mw->layout == weights::DenseLayout::row_major && mw->row_map == nullptr &&
         mw->scales != nullptr && mw->zeros == nullptr && mw->group_elems == 0 &&
@@ -728,15 +740,20 @@ LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts&
     if (kernels::dense::supports_fp8_a16(*mw, step)) return LinearPath::fp8_a16;
     if (kernels::dense::supports_gemv(*mw, step)) return LinearPath::gemv;
     if (can_native_fp8(*mw, step, facts)) return LinearPath::native_fp8;
-    if (facts.cc_major >= 8 && kernels::dense::supports_native_wide_gemv(*mw, step)) {
+    if (facts.cc_major >= 7 && kernels::dense::supports_native_wide_gemv(*mw, step)) {
         return LinearPath::native_wide;
     }
-    if (facts.cc_major >= 8 && kernels::dense::supports_small_gemm_q8(*mw, step)) {
+    // Tiles have writing kernels up to 32 rows: a token must get the same bits in every such batch.
+    if (step > (mw->layout == weights::DenseLayout::s8tc_16x32 ? kernels::dense::k_max_batch_decode_m : kernels::dense::k_max_decode_m) &&
+        kernels::dense::q8_gemm_sm70_supported(*mw, facts)) {
+        return LinearPath::q8_tc;
+    }
+    if (facts.cc_major >= 7 && kernels::dense::supports_small_gemm_q8(*mw, step)) {
         return LinearPath::small_gemm_q8;
     }
     if (can_prefill_fp8_dequant(*mw, step, facts)) return LinearPath::fp8_dequant;
     if (kernels::dense::supports_q8_tc_gemm(*mw, step, facts)) return LinearPath::q8_tc;
-    if (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(*mw)) return LinearPath::w8a8;
+    if (facts.cc_major >= 7 && step >= 128 && can_w8a8_linear(*mw)) return LinearPath::w8a8;
     return LinearPath::bf16_dequant;
 }
 
@@ -751,7 +768,7 @@ QuantActKind preferred_quant_act_kind(const weights::Dense& w, int rows, const g
         case LinearPath::fp8_dequant:
             return QuantActKind::fp8;
         case LinearPath::q8_tc:
-            return QuantActKind::q8_tc;
+            return kernels::dense::q8_gemm_sm70_supported(w, facts) ? QuantActKind::none : QuantActKind::q8_tc;
         case LinearPath::w8a8:
             return QuantActKind::int8;
         case LinearPath::small_gemm_q8:
@@ -781,7 +798,7 @@ bool supports_fused_quant_act(const weights::Dense& w, int rows, QuantActKind ki
         case QuantActKind::int8:
             return path == LinearPath::w8a8;
         case QuantActKind::q8_tc:
-            return path == LinearPath::q8_tc;
+            return path == LinearPath::q8_tc && kernels::dense::supports_q8_tc_gemm_shape(w, facts);
         case QuantActKind::q8_small:
             return path == LinearPath::small_gemm_q8;
         case QuantActKind::none:
@@ -801,7 +818,7 @@ QuantAct prepare_quant_act(Ctx& c, Tensor<const __nv_bfloat16> x,
     int small_n = 0;
     bool small_sum = false;
     const bool allow_small =
-        facts.cc_major >= 8 && x.rows <= kernels::dense::k_small_gemm_max_m && (x.cols & 255) == 0;
+        facts.cc_major >= 7 && x.rows <= kernels::dense::k_small_gemm_max_m && (x.cols & 255) == 0;
 
     for (const weights::Dense* w : ws) {
         if (w == nullptr || w->data == nullptr) continue;

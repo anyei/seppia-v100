@@ -61,6 +61,8 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     std::string_view default_model_id() const noexcept override { return "fake-batch"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return max_ctx_; }
+    int effective_prefill_chunk_tokens() const noexcept override { return chunk_override; }
+    int chunk_override = 0;
     kv::Format kv_format() const noexcept override { return kv_format_override; }
     bool has_vision() const noexcept override { return has_vision_override; }
     image::GridSpec vision_grid() const noexcept override {
@@ -1142,6 +1144,16 @@ void test_init_runtime_pool_single_shot_no_poison() {
     poisoned.init_batch_pool(single_pool);
     SEPPIA_TEST_THROWS(plan::bind_pool(poisoned, &drafter, pool), std::logic_error);
     SEPPIA_TEST_EQ(poisoned.init_batch_pool_calls, 1);
+    runtime.chunk_override = pool.prefill_chunk_tokens / 2;  // found out at the first reading: allowed, the loop takes the smaller piece
+    plan::validate_bound_pool(runtime, &drafter, pool);
+    FakeBatchRuntime small(make_qwen4_capability_spec(), k_ctx_140k);  // from the start: not what was planned
+    small.finalize_reserve_override = 384u * k_mib;
+    small.chunk_override = pool.prefill_chunk_tokens / 2;
+    FakeMultiSlotDrafter small_drafter;
+    small_drafter.caps_override = draft::SlotCaps{8, 0, 10u * k_mib};
+    small.bind_drafter(&small_drafter);
+    SEPPIA_TEST_THROWS(plan::bind_pool(small, &small_drafter, pool), std::logic_error);
+    SEPPIA_TEST_EQ(small.init_batch_pool_calls, 1);
     runtime.grow_kv_pages(pool.initial_kv_pages + 1);
     SEPPIA_TEST_THROWS(plan::validate_bound_pool(runtime, &drafter, pool), std::logic_error);
 }

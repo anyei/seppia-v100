@@ -113,7 +113,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         vision_ = std::make_unique<vision::VitMergerEncoder>(
             *cfg_.vision_path, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
             stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident,
-            vision::VitMergerConfig::standard_27l(), cfg_.vision_layout);
+            vision::VitMergerConfig::standard_27l(model_.hidden), cfg_.vision_layout);
     }
 
     const bool has_s8tc_moe = std::any_of(
@@ -895,6 +895,11 @@ model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
         }
         planes.push_back(
             {&state.qsa_pool_heaps[fi], state.qsa_k_pool[f], page_b.pool, step.pool});
+    }
+    // The last step may have left its window for the CPU experts open: no resize while it is.
+    if (weights.spill_moe != nullptr && state.pending_spill_settle_rows > 0) {
+        weights.spill_moe->settle_accepted(state.pending_spill_settle_rows);
+        state.pending_spill_settle_rows = 0;
     }
     const model::ElasticVmmContext ctx{
         .kv_planes = planes,

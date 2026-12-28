@@ -474,7 +474,7 @@ void test_linear(Rng& rng, const GpuContext& gpu) {
         }
     }
 
-    if (gpu.facts.cc_major >= 8) {
+    if (gpu.facts.cc_major >= 7) {
         constexpr int k_k = 1024;
         for (const int n_out : {512, 524}) {
             const auto w = rand_bf16(rng, std::size_t(n_out) * k_k, 0.2);
@@ -1136,7 +1136,7 @@ void test_bf16_gemm_odd_m_shapes(Rng& rng, const GpuContext& gpu) {
 }
 
 void test_large_int8_linear(Rng& rng, const GpuContext& gpu) {
-    if (gpu.facts.cc_major < 8) return;
+    if (gpu.facts.cc_major < 7) return;
     constexpr int k_n = 512;
     constexpr int k_k = 512;
     const auto w = rand_bf16(rng, std::size_t(k_n) * k_k, 0.2);

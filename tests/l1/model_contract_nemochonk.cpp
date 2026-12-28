@@ -451,7 +451,7 @@ int main() {
 
         const int n_pages = (6 + bs.page_tokens - 1) / bs.page_tokens;
         const std::size_t pack_bytes =
-            static_cast<std::size_t>(n_pages) * bs.kv_page_bytes + bs.slot_state_bytes;
+            static_cast<std::size_t>(n_pages) * bs.kv_page_bytes + bs.checkpoint_bytes;
         cuda::DeviceBuffer packed_dev(pack_bytes);
         rt->copy_slot(slot0, ckpt0);
         const auto page_span =

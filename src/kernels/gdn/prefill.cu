@@ -1,5 +1,7 @@
 #include "kernels/common/mma.cuh"
+#include "kernels/common/sm70.cuh"
 #include "kernels/gdn/gdn_device.cuh"
+#include "kernels/gdn/prefill_sm70.h"
 
 #include "core/cuda_check.h"
 #include "core/math.h"
@@ -65,6 +67,15 @@ struct alignas(128) ScanRingSmem {
 static_assert(sizeof(ScanRingSmem<16>) * 2 <= 98 * 1024);
 static_assert(sizeof(ScanRingSmem<32>) * 2 <= 98 * 1024);
 
+#if SEPPIA_SM70_SHIMS
+using sm70::mbarrier_arrive;
+using sm70::mbarrier_init;
+using sm70::mbarrier_wait_parity;
+
+__device__ __forceinline__ void mbarrier_arrive_cp_async_noinc(uint64_t* bar) {
+    mbarrier_arrive(bar);
+}
+#else
 __device__ __forceinline__ void mbarrier_init(uint64_t* bar, uint32_t arrive_count) {
     const uint32_t addr = smem_addr(bar);
     asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(addr), "r"(arrive_count) : "memory");
@@ -102,6 +113,7 @@ __device__ __forceinline__ void mbarrier_wait_parity(uint64_t* bar, uint32_t par
                  : "memory");
 #endif
 }
+#endif
 
 struct alignas(16) PrefillSmem {
     uint16_t k_hi[k_chunk][k_kp];
@@ -144,17 +156,25 @@ static_assert(sizeof(PrefillSmem) <= 48 * 1024);
 
 __device__ __forceinline__ uint32_t f32_to_tf32_bits(float x) {
     uint32_t out;
+#if SEPPIA_SM70_SHIMS
+    out = sm70::f32_to_tf32_rna(x);
+#else
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(out) : "f"(x));
+#endif
     return out;
 }
 
 __device__ __forceinline__ void mma_m16n8k8_tf32(float (&d)[4], uint32_t a0, uint32_t a1,
                                                  uint32_t a2, uint32_t a3, uint32_t b0,
                                                  uint32_t b1) {
+#if SEPPIA_SM70_SHIMS
+    sm70::mma_m16n8<sm70::DotF32>(d, a0, a1, a2, a3, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ int fp16_scale_exp(float amax) {
@@ -1472,7 +1492,7 @@ std::size_t prefill_workspace_bytes(const Shape& shape, int tokens) noexcept {
 
 std::size_t prefill_conv_workspace_bytes(const Shape& shape, int tokens) noexcept {
     if (shape.conv_k != 4) return 0;
-    return wy16_workspace_bytes(shape, tokens);
+    return wy16_workspace_bytes(shape, math::align_up(tokens, 32));  // the V100 kernels take 32 tokens at a time
 }
 
 void prefill_conv(const Shape& shape, const PrefillConvArgs& args, cudaStream_t stream) {
@@ -1499,7 +1519,9 @@ void prefill_conv(const Shape& shape, const PrefillConvArgs& args, cudaStream_t 
     const __nv_bfloat16* const v_ptr = args.qkv + 2 * shape.key_dim();
     const int dv = pick_gdn_dv(shape.v_heads, args.sms);
 
-    dispatch_bool(shape.head_map == HeadMap::tiled, [&](auto tiled_c) {
+    const bool sm70 = args.cc >= 70 && args.cc < 80;
+    if (sm70) prefill_conv_sm70(shape, args, stream);
+    else dispatch_bool(shape.head_map == HeadMap::tiled, [&](auto tiled_c) {
         constexpr bool k_tiled = decltype(tiled_c)::value;
         gdn_prepare_kernel<k_tiled, true, true><<<prep_grid, k_prep_threads, 0, stream>>>(
             args.qkv, nullptr, args.qkv_stride, 0, args.conv_w, args.conv_state_in, nullptr,

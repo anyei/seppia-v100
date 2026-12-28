@@ -2,10 +2,17 @@
 #include "core/os.h"
 #include "models/common/spill_moe.h"
 #include "models/common/spill/host.h"
+#include "models/common/spill/quant_rows.h"
 #include "test_support.h"
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <bit>
+#include <utility>
+#include <span>
+#include <random>
+#include <optional>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1122,7 +1129,375 @@ void test_spill_decode_verify_wave_chunking() {
 
 }  // namespace
 
+// Experts divided over CPU nodes: every number has the same bits as one whole expert computed for one token,
+// whatever the split, the number of threads and the batch.
+void test_expert_pool_parts_same_bits() {
+    std::mt19937 rng(11);
+    for (const auto& [hidden, inter] : {std::pair{160, 96}, std::pair{640, 288}, std::pair{64, 32}}) {
+        constexpr int experts = 24, top_k = 6, max_rows = 32;
+        const std::size_t half = static_cast<std::size_t>(inter) * static_cast<std::size_t>(hidden / 32 * 17);
+        const std::size_t w2_bytes = static_cast<std::size_t>(hidden) * static_cast<std::size_t>(inter / 32 * 17);
+        std::vector<uint8_t> w13(2 * half * experts), w2(w2_bytes * experts);
+        for (auto* v : {&w13, &w2}) {
+            for (std::size_t i = 0; i < v->size(); ++i) {
+                (*v)[i] = static_cast<uint8_t>(i % 17 == 0 ? 120 + rng() % 6 : rng());
+            }
+        }
+        kernels::Expert ex{};
+        ex.w13 = w13.data();
+        ex.w2 = w2.data();
+        ex.w13_format = ex.w2_format = kernels::ExpertFormat::mxfp4;
+        ex.gate_up = kernels::GateUpLayout::split;
+        kernels::MoeShape sh{};
+        sh.hidden = hidden;
+        sh.inter = inter;
+        sh.experts = experts;
+        sh.top_k = top_k;
+        sh.act = kernels::MoeAct::swiglu;
+        sh.swiglu_limit = 10.0f;
+        sh.softcap_act = hidden == 640;
+        const kernels::UpActMode mode = kernels::resolve_up_act_mode(ex.gate_up, sh);
+        const auto run = [&](const ExpertPoolPlan& plan, std::optional<CpuMoeIsa> isa, int rows,
+                             std::span<const int32_t> ids, std::span<const float> x) {
+            ExpertPool pool(plan, hidden, inter, max_rows, top_k, isa);
+            std::vector<float> out(static_cast<std::size_t>(rows * top_k * hidden), -7.0f);
+            for (int rep = 0; rep < 3; ++rep) pool.run_layer(ex, sh, 2 * half, w2_bytes, rows, ids, x, out);
+            return out;
+        };
+        const auto direct = [&](bool avx2, int rows, std::span<const int32_t> ids, std::span<const float> x) {
+            std::vector<float> out(static_cast<std::size_t>(rows * top_k * hidden), -7.0f);
+            std::vector<float> g(static_cast<std::size_t>(inter)), u(g), a(g);
+            std::vector<uint16_t> xb(static_cast<std::size_t>(hidden)), ab(static_cast<std::size_t>(inter));
+            for (int p = 0; p < rows * top_k; ++p) {
+                const int32_t e = ids[static_cast<std::size_t>(p)];
+                if (e < 0) continue;
+                const uint8_t* w = w13.data() + 2 * half * static_cast<std::size_t>(e);
+                const uint8_t* d = w2.data() + w2_bytes * static_cast<std::size_t>(e);
+                const float* in = x.data() + static_cast<std::ptrdiff_t>(p / top_k) * hidden;
+                float* dst = out.data() + static_cast<std::ptrdiff_t>(p) * hidden;
+                if (avx2) {
+                    detail::mxfp4_matvec_avx2(w, 0, inter, hidden, in, 1, g.data(), inter);
+                    detail::mxfp4_matvec_avx2(w, inter, 2 * inter, hidden, in, 1, u.data(), inter);
+                    detail::eval_up_act_row_avx2(mode, g.data(), u.data(), inter,
+                                                 sh.swiglu_limit, 0.0f, a.data());
+                    detail::mxfp4_matvec_avx2(d, 0, hidden, inter, a.data(), 1, dst, hidden);
+                } else {
+                    convert_row_bf16(in, hidden, xb.data());
+                    detail::mxfp4_matvec_scalar_bf16(w, 0, inter, hidden, xb.data(), 1, g.data(), inter);
+                    detail::mxfp4_matvec_scalar_bf16(w, inter, 2 * inter, hidden, xb.data(), 1, u.data(), inter);
+                    for (int c = 0; c < inter; ++c) {
+                        const auto uc = static_cast<std::size_t>(c);
+                        a[uc] = eval_up_act_host(mode, g[uc], u[uc], sh.swiglu_limit, 0.0f);
+                    }
+                    convert_row_bf16(a.data(), inter, ab.data());
+                    detail::mxfp4_matvec_scalar_bf16(d, 0, hidden, inter, ab.data(), 1, dst, hidden);
+                }
+            }
+            return out;
+        };
+        const os::CpuFeatures cpu = os::probe_cpu_features();
+        for (const double first : {0.5, 0.3, 0.02, 1.0}) {  // 0.02: a node without rows of the smaller matrices
+            const std::vector<std::vector<int>> cpus(2, std::vector<int>(4, 0));
+            const std::vector<double> end{first, 1.0};
+            ExpertPoolPlan two = plan_split_expert_pool(cpus, end, 1);
+            SEPPIA_TEST_EQ(two.worker_count, 7);
+            SEPPIA_TEST_EQ(two.worker_part.back(), 1);
+            two.worker_cpu_sets.clear();  // the test machine may have one core
+            for (const CpuMoeIsa isa : {CpuMoeIsa::avx2, CpuMoeIsa::scalar}) {
+                if (isa == CpuMoeIsa::avx2 && !(cpu.has_avx2 && cpu.has_fma)) continue;
+                for (const int rows : {1, 2, 9, 32}) {
+                    std::vector<int32_t> ids(static_cast<std::size_t>(rows * top_k));
+                    for (auto& e : ids) e = rng() % 3 == 0 ? -1 : static_cast<int32_t>(rng() % experts);
+                    std::normal_distribution<float> nd;
+                    std::vector<float> x(static_cast<std::size_t>(rows * hidden));
+                    for (auto& v : x) v = nd(rng);
+                    const auto a = direct(isa == CpuMoeIsa::avx2, rows, ids, x), b = run(two, isa, rows, ids, x);
+                    std::size_t diff = 0, at = 0;
+                    for (std::size_t i = 0; i < a.size(); ++i) {
+                        if (std::bit_cast<uint32_t>(a[i]) != std::bit_cast<uint32_t>(b[i]) && diff++ == 0) at = i;
+                    }
+                    if (diff != 0) {
+                        std::fprintf(stderr, "hidden %d inter %d first %.2f isa %d rows %d: %zu of %zu differ, at %zu: %g and %g\n", hidden,
+                                    inter, first, static_cast<int>(isa), rows, diff, a.size(), at, a[at], b[at]);
+                    }
+                    SEPPIA_TEST_EQ(diff, std::size_t{0});
+                }
+            }
+        }
+    }
+    // run_batch: the same bits as run_layer for every pair, whatever the split.
+    {
+        constexpr int hidden = 640, inter = 288, experts = 24, rows = 300;
+        const std::size_t half = static_cast<std::size_t>(inter) * (hidden / 32 * 17), w2_bytes = static_cast<std::size_t>(hidden) * (inter / 32 * 17);
+        std::vector<uint8_t> w13(2 * half * experts), w2(w2_bytes * experts);
+        for (auto* v : {&w13, &w2}) {
+            for (std::size_t i = 0; i < v->size(); ++i) (*v)[i] = static_cast<uint8_t>(i % 17 == 0 ? 120 + rng() % 6 : rng());
+        }
+        ExpertBatch b{};
+        b.host_expert.w13 = w13.data();
+        b.host_expert.w2 = w2.data();
+        b.host_expert.w13_format = b.host_expert.w2_format = kernels::ExpertFormat::mxfp4;
+        b.host_expert.gate_up = kernels::GateUpLayout::split;
+        b.shape.hidden = hidden;
+        b.shape.inter = inter;
+        b.shape.experts = experts;
+        b.shape.top_k = 1;
+        b.shape.act = kernels::MoeAct::swiglu;
+        b.shape.swiglu_limit = 10.0f;
+        b.w13_stride_bytes = 2 * half;
+        b.w2_stride_bytes = w2_bytes;
+        b.rows = rows;
+        std::normal_distribution<float> nd;
+        std::vector<uint16_t> xb(static_cast<std::size_t>(rows) * hidden);
+        std::vector<float> xf(xb.size());
+        for (std::size_t i = 0; i < xb.size(); ++i) {
+            xb[i] = f32_to_bf16(nd(rng));
+            xf[i] = bf16_to_f32(xb[i]);
+        }
+        b.x_bf16 = xb.data();
+        std::vector<int32_t> list, begin{0}, row;
+        for (const int count : {300, 131, 33, 32, 5, 4, 3, 2, 1, 0}) {
+            list.push_back(static_cast<int32_t>(list.size() * 2 + 1));
+            for (int i = 0; i < count; ++i) row.push_back(count == rows ? i : static_cast<int32_t>(rng() % rows));
+            begin.push_back(static_cast<int32_t>(row.size()));
+        }
+        b.experts = list;
+        b.pair_begin = begin;
+        b.pair_row = row;
+        const os::CpuFeatures cpu = os::probe_cpu_features();
+        for (const CpuMoeIsa isa : {CpuMoeIsa::avx2, CpuMoeIsa::scalar}) {
+            if (isa == CpuMoeIsa::avx2 && !(cpu.has_avx2 && cpu.has_fma)) continue;
+            for (const double first : {0.5, 0.3, 1.0}) {
+                ExpertPoolPlan plan = plan_split_expert_pool(std::vector<std::vector<int>>(2, std::vector<int>(4, 0)), std::vector<double>{first, 1.0}, 0);
+                plan.worker_cpu_sets.clear();
+                ExpertPool pool(plan, hidden, inter, 1, 1, isa);
+                std::vector<float> out(row.size() * hidden, -7.0f), one(hidden);
+                b.out = out.data();
+                pool.run_batch(b);
+                pool.run_batch(b);
+                if (isa != CpuMoeIsa::avx2) continue;  // scalar run_layer goes over bf16
+                for (std::size_t i = 0; i < list.size(); ++i) {
+                    for (int p = begin[i]; p < begin[i + 1]; ++p) {
+                        const auto at = static_cast<std::size_t>(p), r = static_cast<std::size_t>(row[at]);
+                        pool.run_layer(b.host_expert, b.shape, 2 * half, w2_bytes, 1, std::span(&list[i], 1), std::span(xf).subspan(r * hidden, hidden), one);
+                        SEPPIA_TEST_CHECK(std::memcmp(one.data(), out.data() + at * hidden, sizeof(float) * hidden) == 0);
+                    }
+                }
+            }
+        }
+        ExpertPoolPlan plain{};
+        plain.worker_count = 3;
+        ExpertPool pool(plain, hidden, inter, 1, 1);
+        std::vector<float> out(row.size() * hidden, -7.0f);
+        b.out = out.data();
+        pool.run_batch(b);
+        SEPPIA_TEST_CHECK(std::ranges::none_of(out, [](float v) { return v == -7.0f; }));
+        const std::atomic<bool> stop{true};
+        b.cancel = &stop;
+        pool.run_batch(b);
+        b.cancel = nullptr;
+        row[7] = rows;
+        SEPPIA_TEST_THROWS(pool.run_batch(b), std::runtime_error);
+    }
+    SEPPIA_TEST_THROWS((void)plan_split_expert_pool(std::vector<std::vector<int>>{{0}}, std::vector<double>{1.0}, 0),
+                       std::runtime_error);
+}
+
+// Rows of GGUF formats: random blocks with harmless scales.
+std::vector<uint8_t> random_quant_rows(SplitMix64& rng, kernels::ExpertFormat f, int rows, int cols) {
+    const detail::QuantRowSpec spec = detail::quant_row_spec(f);
+    std::vector<uint8_t> out(static_cast<std::size_t>(rows) * spec.row_bytes(cols));
+    for (uint8_t& b : out) b = static_cast<uint8_t>(rng.next());
+    for (std::size_t at = 0; at < out.size(); at += spec.block_bytes) {
+        const int halves = f == kernels::ExpertFormat::q8_0 ? 1 : 2;
+        for (int i = 0; i < halves; ++i) {
+            const uint16_t h = f32_to_f16(rng.uniform(-0.02f, 0.02f));
+            std::memcpy(out.data() + at + 2 * i, &h, 2);
+        }
+        if (f != kernels::ExpertFormat::q8_0) continue;
+        for (std::size_t i = 2; i < 34; ++i) out[at + i] = out[at + i] == 0x80 ? 0x81 : out[at + i];
+    }
+    return out;
+}
+
+// One row as numbers, written from the format's description and not from the code under test.
+std::vector<double> decode_quant_row(kernels::ExpertFormat f, const uint8_t* w, int cols) {
+    const auto half = [](const uint8_t* p) {
+        uint16_t h;
+        std::memcpy(&h, p, 2);
+        return static_cast<double>(f16_to_f32(h));
+    };
+    std::vector<double> out;
+    const detail::QuantRowSpec spec = detail::quant_row_spec(f);
+    for (int b = 0; b < cols / spec.block_cols; ++b, w += spec.block_bytes) {
+        for (int i = 0; i < spec.block_cols; ++i) {
+            if (f == kernels::ExpertFormat::q8_0) {
+                out.push_back(half(w) * static_cast<int8_t>(w[2 + i]));
+            } else if (f == kernels::ExpertFormat::q5_1) {
+                uint32_t fifth;
+                std::memcpy(&fifth, w + 4, 4);
+                const int low = i < 16 ? w[8 + i] % 16 : w[8 + i - 16] / 16;
+                out.push_back(half(w) * (low + 16 * static_cast<int>(fifth >> i & 1u)) + half(w + 2));
+            } else {
+                const bool five = f == kernels::ExpertFormat::q5_k;
+                const int part = i / 32, pair = i / 64;
+                const uint8_t* const s = w + 4;
+                const int scale = part < 4 ? s[part] % 64 : s[4 + part] % 16 + 16 * (s[part - 4] / 64);
+                const int offset = part < 4 ? s[4 + part] % 64 : s[4 + part] / 16 + 16 * (s[part] / 64);
+                const uint8_t* const low = w + (five ? 48 : 16) + 32 * pair;
+                int q = part % 2 == 0 ? low[i % 32] % 16 : low[i % 32] / 16;
+                if (five) q += 16 * (w[16 + i % 32] >> part & 1);
+                out.push_back(half(w) * scale * q - half(w + 2) * offset);
+            }
+        }
+    }
+    return out;
+}
+
+constexpr std::array k_quant_formats{kernels::ExpertFormat::q4_k, kernels::ExpertFormat::q5_k, kernels::ExpertFormat::q5_1,
+                                     kernels::ExpertFormat::q8_0};
+
+void test_quant_rows_right_and_same_bits() {
+    SplitMix64 rng;
+    constexpr int rows = 37, nt = 5;
+    for (const auto f : k_quant_formats) {
+        const detail::QuantRowSpec spec = detail::quant_row_spec(f);
+        for (const int cols : {spec.block_cols, 2560}) {
+            const std::vector<uint8_t> w = random_quant_rows(rng, f, rows, cols);
+            std::vector<float> x(static_cast<std::size_t>(nt) * cols);
+            for (float& v : x) v = rng.uniform(-3.0f, 3.0f) * (rng.next() % 50 == 0 ? 20.0f : 1.0f);
+            std::fill_n(x.begin() + cols, spec.block_cols, 0.0f);  // a block of zeros
+            const std::size_t bytes = detail::rounded_input_bytes(spec.block_cols, cols);
+            std::array<std::vector<std::byte>, 2> in{std::vector<std::byte>(bytes * nt), std::vector<std::byte>(bytes * nt)};
+            std::array<const void*, nt> at{};
+            for (int t = 0; t < nt; ++t) {
+                const auto i = static_cast<std::size_t>(t);
+                detail::round_input_plain(spec.block_cols, &x[i * cols], cols, &in[0][i * bytes]);
+                detail::round_input_avx2(spec.block_cols, &x[i * cols], cols, &in[1][i * bytes]);
+                at[i] = &in[1][i * bytes];
+            }
+            SEPPIA_TEST_CHECK(in[0] == in[1]);
+            const auto rounded = [&](int t, int c) {
+                const auto b = static_cast<std::size_t>(c / spec.block_cols), i = static_cast<std::size_t>(t);
+                if (spec.block_cols == 256) {
+                    const auto& r = reinterpret_cast<const detail::RoundedInput256*>(at[i])[b];
+                    return std::pair{static_cast<double>(r.scale) * r.v[c % 256], std::fabs(static_cast<double>(r.scale))};
+                }
+                const auto& r = reinterpret_cast<const detail::RoundedInput32*>(at[i])[b];
+                return std::pair{static_cast<double>(r.scale) * r.v[c % 32], static_cast<double>(r.scale)};
+            };
+            std::vector<double> ref;
+            for (int t = 0; t < nt; ++t) {
+                for (int c = 0; c < cols; ++c) {
+                    const auto [value, step] = rounded(t, c);
+                    SEPPIA_TEST_CHECK(std::fabs(value - x[static_cast<std::size_t>(t) * cols + c]) <= step * 0.5001 + 1e-9);
+                }
+                for (int r = 0; r < rows; ++r) {
+                    const auto row = decode_quant_row(f, w.data() + static_cast<std::size_t>(r) * spec.row_bytes(cols), cols);
+                    double sum = 0.0;
+                    for (int c = 0; c < cols; ++c) sum += row[static_cast<std::size_t>(c)] * rounded(t, c).first;
+                    ref.push_back(sum);
+                }
+            }
+            std::vector<float> all(static_cast<std::size_t>(nt) * rows), plain = all;
+            std::array<float*, nt> y{}, yp{};
+            for (std::size_t t = 0; t < nt; ++t) {
+                y[t] = &all[t * rows];
+                yp[t] = &plain[t * rows];
+            }
+            detail::quant_rows_avx2(f, w.data(), 0, rows, cols, at.data(), nt, y.data());
+            detail::quant_rows_plain(f, w.data(), 0, rows, cols, at.data(), nt, yp.data());
+            SEPPIA_TEST_CHECK(rel_l2_f64(all, ref) < 1e-6);
+            SEPPIA_TEST_CHECK(rel_l2_f64(plain, ref) < 1e-6);
+            for (std::size_t t = 0; t < nt; ++t) {  // alone, and cut elsewhere
+                for (int r0 = 0; r0 < rows; r0 += 11) {
+                    std::array<float, 11> one{};
+                    float* const to = one.data();
+                    const int n = std::min(11, rows - r0);
+                    detail::quant_rows_avx2(f, w.data(), r0, r0 + n, cols, &at[t], 1, &to);
+                    SEPPIA_TEST_CHECK(std::memcmp(to, y[t] + r0, static_cast<std::size_t>(n) * sizeof(float)) == 0);
+                }
+            }
+            x[3] = std::numeric_limits<float>::infinity();
+            detail::round_input_plain(spec.block_cols, x.data(), cols, in[0].data());
+            detail::round_input_avx2(spec.block_cols, x.data(), cols, in[1].data());
+            detail::quant_rows_avx2(f, w.data(), 0, rows, cols, at.data(), 1, y.data());
+            detail::quant_rows_plain(f, w.data(), 0, rows, cols, at.data(), 1, yp.data());
+            SEPPIA_TEST_CHECK(std::isnan(all[0]) && std::isnan(plain[0]));
+        }
+    }
+}
+
+// The sizes of Qwen3.8-Flash-Next, every pair of formats: against the steps one by one, then the same bits alone, in a batch and
+// with the rows divided over two nodes.
+void test_expert_pool_quant_formats() {
+    SplitMix64 rng;
+    constexpr int hidden = 2560, inter = 640, experts = 5, top_k = 3, rows = 9;
+    kernels::MoeShape shape{};
+    shape.hidden = hidden, shape.inter = inter, shape.experts = experts, shape.top_k = top_k, shape.softcap_act = false;
+    std::vector<float> x(static_cast<std::size_t>(rows) * hidden);
+    for (float& v : x) v = rng.uniform(-1.0f, 1.0f);
+    std::vector<int32_t> ids;
+    for (int r = 0; r < rows; ++r) {
+        for (int k = 0; k < top_k; ++k) ids.push_back(k == 2 && r % 3 == 0 ? -1 : (r * 2 + k) % experts);
+    }
+    const auto uneven = plan_split_expert_pool(std::vector<std::vector<int>>(2, std::vector<int>(4, 0)), std::vector<double>{0.3, 1.0}, 0);
+    ExpertPoolPlan single{};
+    single.worker_count = 3;
+    for (const auto up : {kernels::ExpertFormat::q4_k, kernels::ExpertFormat::q5_k}) {
+        for (const auto down : k_quant_formats) {
+            const detail::QuantRowSpec us = detail::quant_row_spec(up), ds = detail::quant_row_spec(down);
+            kernels::Expert ex{};
+            ex.w13_format = up, ex.w2_format = down, ex.gate_up = kernels::GateUpLayout::split;
+            if (!ds.takes(inter)) {
+                SEPPIA_TEST_CHECK(!can_compute_expert_rows(ex, shape));  // 640 is no multiple of 256
+                continue;
+            }
+            const std::size_t half = inter * us.row_bytes(hidden), w2_bytes = hidden * ds.row_bytes(inter);
+            const auto w13 = random_quant_rows(rng, up, 2 * inter * experts, hidden);
+            const auto w2 = random_quant_rows(rng, down, hidden * experts, inter);
+            ex.w13 = w13.data(), ex.w2 = w2.data();
+            SEPPIA_TEST_CHECK(can_compute_expert_rows(ex, shape));
+            std::vector<float> want(ids.size() * hidden, 7.0f), first;
+            for (std::size_t p = 0; p < ids.size(); ++p) {
+                if (ids[p] < 0) continue;
+                std::vector<std::byte> in(detail::rounded_input_bytes(us.block_cols, hidden)), mid(detail::rounded_input_bytes(ds.block_cols, inter));
+                std::vector<float> gu(2 * inter), act(inter);
+                detail::round_input_plain(us.block_cols, &x[p / top_k * hidden], hidden, in.data());
+                const void* from = in.data();
+                float* to = gu.data();
+                detail::quant_rows_plain(up, w13.data() + static_cast<std::size_t>(ids[p]) * 2 * half, 0, 2 * inter, hidden, &from, 1, &to);
+                detail::eval_up_act_row_avx2(kernels::resolve_up_act_mode(ex.gate_up, shape), gu.data(), gu.data() + inter, inter, 0.0f, 0.0f, act.data());
+                detail::round_input_plain(ds.block_cols, act.data(), inter, mid.data());
+                from = mid.data(), to = &want[p * hidden];
+                detail::quant_rows_plain(down, w2.data() + static_cast<std::size_t>(ids[p]) * w2_bytes, 0, hidden, inter, &from, 1, &to);
+            }
+            for (const ExpertPoolPlan& plan : {single, uneven}) {
+                ExpertPool pool(plan, hidden, inter, 32, top_k);
+                std::vector<float> out(want.size(), 7.0f);
+                pool.run_layer(ex, shape, 2 * half, w2_bytes, rows, ids, x, out);
+                SEPPIA_TEST_CHECK(rel_l2_f32(out, want) < 2e-3);
+                if (first.empty()) first = out;
+                SEPPIA_TEST_CHECK(std::memcmp(out.data(), first.data(), out.size() * sizeof(float)) == 0);
+                for (std::size_t r = 0; r < rows; ++r) {
+                    std::vector<float> one(static_cast<std::size_t>(top_k) * hidden, 7.0f);
+                    pool.run_layer(ex, shape, 2 * half, w2_bytes, 1, std::span(ids).subspan(r * top_k, top_k),
+                                   std::span(x).subspan(r * hidden, hidden), one);
+                    SEPPIA_TEST_CHECK(std::memcmp(one.data(), &first[r * one.size()], one.size() * sizeof(float)) == 0);
+                }
+            }
+            ExpertPool scalar(single, hidden, inter, 32, top_k, CpuMoeIsa::scalar);
+            std::vector<float> out(want.size(), 7.0f);
+            scalar.run_layer(ex, shape, 2 * half, w2_bytes, rows, ids, x, out);
+            SEPPIA_TEST_CHECK(rel_l2_f32(out, want) < 2e-3);
+        }
+    }
+}
+
 int main() {
+    test_expert_pool_parts_same_bits();
+    test_quant_rows_right_and_same_bits();
+    test_expert_pool_quant_formats();
     return seppia::test::run("spill_moe_host", [] {
         test_lru_in_flight_evict_before_land_and_accepted_only();
         test_pe128_ranking();

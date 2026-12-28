@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 using namespace seppia;
@@ -56,6 +57,9 @@ ConvRef conv1d_silu_ref(const std::vector<float>& x, const std::vector<float>& w
     r.state = std::move(hist);
     return r;
 }
+
+constexpr std::pair<gdn::HeadMap, int> k_head_cases[] = {
+    {gdn::HeadMap::grouped, 8}, {gdn::HeadMap::tiled, 8}, {gdn::HeadMap::tiled, 12}};  // value heads for 4 key heads
 
 struct DeltaRef {
     std::vector<double> out;
@@ -276,9 +280,10 @@ GdnRecurrentInputs make_recurrent_inputs(Rng& rng, const gdn::Shape& s, int toke
     return in;
 }
 
-bool test_gates_and_recurrent(GpuContext& ctx, Rng& rng, gdn::HeadMap head_map, bool fp16_strided) {
+bool test_gates_and_recurrent(GpuContext& ctx, Rng& rng, gdn::HeadMap head_map, bool fp16_strided, int v_heads = 32) {
     bool ok = true;
     gdn::Shape s{};
+    s.v_heads = v_heads;
     s.head_map = head_map;
     const char* map_tag = (head_map == gdn::HeadMap::tiled) ? "tiled" : "grouped";
     constexpr int k_tokens = 8;
@@ -414,9 +419,10 @@ bool test_gates_and_recurrent(GpuContext& ctx, Rng& rng, gdn::HeadMap head_map, 
     return ok;
 }
 
-bool test_prefill(GpuContext& ctx, Rng& rng, gdn::HeadMap head_map, bool fp16_state) {
+bool test_prefill(GpuContext& ctx, Rng& rng, gdn::HeadMap head_map, bool fp16_state, int v_heads = 32) {
     bool ok = true;
     gdn::Shape s{};
+    s.v_heads = v_heads;
     s.head_map = head_map;
     const char* map_tag = (head_map == gdn::HeadMap::tiled) ? "tiled" : "grouped";
     constexpr int k_tokens = 130;
@@ -904,10 +910,10 @@ bool test_commit_all_layers_dev_count(const GpuContext& ctx, Rng& rng) {
     const std::vector<int> keeps = {1, 7, 16, 32};
 
     for (int hd : {128, 64}) {
-        for (gdn::HeadMap hm : {gdn::HeadMap::grouped, gdn::HeadMap::tiled}) {
+        for (const auto& [hm, v_heads] : k_head_cases) {
             gdn::Shape s{};
             s.k_heads = 4;
-            s.v_heads = 8;
+            s.v_heads = v_heads;
             s.head_dim = hd;
             s.conv_k = 4;
             s.head_map = hm;
@@ -1022,11 +1028,11 @@ bool test_commit_all_layers_dev_count(const GpuContext& ctx, Rng& rng) {
 bool test_deferred_commit_fold_slots(const GpuContext& ctx, Rng& rng) {
     bool ok = true;
     constexpr int k_slots = 4;
-    for (gdn::HeadMap hm : {gdn::HeadMap::grouped, gdn::HeadMap::tiled}) {
+    for (const auto& [hm, v_heads] : k_head_cases) {
         for (bool persist_l2 : {false, true}) {
             gdn::Shape s{};
             s.k_heads = 4;
-            s.v_heads = 8;
+            s.v_heads = v_heads;
             s.head_dim = 128;
             s.conv_k = 4;
             s.head_map = hm;
@@ -1225,11 +1231,11 @@ bool test_conv1d_recurrent_deferred_norm_gated_q8(const GpuContext& ctx, Rng& rn
         return ts;
     };
 
-    for (gdn::HeadMap hm : {gdn::HeadMap::grouped, gdn::HeadMap::tiled}) {
+    for (const auto& [hm, v_heads] : k_head_cases) {
         for (bool persist_l2 : {false, true}) {
             gdn::Shape s{};
             s.k_heads = 4;
-            s.v_heads = 8;
+            s.v_heads = v_heads;
             s.head_dim = 128;
             s.conv_k = 4;
             s.head_map = hm;
@@ -1516,10 +1522,10 @@ bool test_conv1d_recurrent_deferred_norm_gated_slots(const GpuContext& ctx, Rng&
         {"mixed_gt8_inactive", {2, -1, 0, 1}, {10, 1, 3, 1}},
     };
 
-    for (gdn::HeadMap hm : {gdn::HeadMap::grouped, gdn::HeadMap::tiled}) {
+    for (const auto& [hm, v_heads] : k_head_cases) {
         gdn::Shape s{};
         s.k_heads = 4;
-        s.v_heads = 8;
+        s.v_heads = v_heads;
         s.head_dim = 128;
         s.conv_k = 4;
         s.head_map = hm;
@@ -2555,6 +2561,8 @@ kernels::TreeSpec build_dfs_tree_spec(const std::vector<int8_t>& parent) {
 
 bool test_conv1d_recurrent_deferred_norm_gated_slots_tree(const GpuContext& ctx, Rng& rng) {
     bool ok = true;
+    // Relative above 1: the output is bf16, whose steps grow with the value.
+    const auto error_at = [](double got, double ref) { return std::fabs(got - ref) / std::max(1.0, std::fabs(ref)); };
     double max_err = 0.0;
 
     const std::vector<int8_t> p4a = {-1, 0, 1, 0};
@@ -2580,10 +2588,10 @@ bool test_conv1d_recurrent_deferred_norm_gated_slots_tree(const GpuContext& ctx,
                 build_dfs_tree_spec(p4a), build_dfs_tree_spec(p4b)}},
     };
 
-    for (gdn::HeadMap hm : {gdn::HeadMap::grouped, gdn::HeadMap::tiled}) {
+    for (const auto& [hm, v_heads] : k_head_cases) {
         gdn::Shape s{};
         s.k_heads = 4;
-        s.v_heads = 8;
+        s.v_heads = v_heads;
         s.head_dim = 128;
         s.conv_k = 4;
         s.head_map = hm;
@@ -2750,8 +2758,7 @@ bool test_conv1d_recurrent_deferred_norm_gated_slots_tree(const GpuContext& ctx,
                                  rs0.data() + b * rec_stride, ref_y, nullptr, nullptr);
                     const float* got_y = h_out1.data() + static_cast<std::size_t>(r0 + node) * val_dim;
                     for (int i = 0; i < val_dim; ++i) {
-                        max_err = std::max(max_err, std::fabs(static_cast<double>(got_y[i]) -
-                                                              static_cast<double>(ref_y[static_cast<std::size_t>(i)])));
+                        max_err = std::max(max_err, error_at(got_y[i], ref_y[static_cast<std::size_t>(i)]));
                     }
                 }
                 const int leaf = tc.nodes - 1;
@@ -2800,8 +2807,7 @@ bool test_conv1d_recurrent_deferred_norm_gated_slots_tree(const GpuContext& ctx,
                                  rs_after_r1.data() + b * rec_stride, ref_y, nullptr, nullptr);
                     const float* got_y = h_out2.data() + static_cast<std::size_t>(r0 + node) * val_dim;
                     for (int i = 0; i < val_dim; ++i) {
-                        max_err = std::max(max_err, std::fabs(static_cast<double>(got_y[i]) -
-                                                              static_cast<double>(ref_y[static_cast<std::size_t>(i)])));
+                        max_err = std::max(max_err, error_at(got_y[i], ref_y[static_cast<std::size_t>(i)]));
                     }
                 }
             }
@@ -2816,9 +2822,18 @@ bool test_conv1d_recurrent_deferred_norm_gated_slots_tree(const GpuContext& ctx,
 bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
     bool ok = true;
 
+    struct Edge {
+        int k_heads = 16, v_heads = 32;
+        float eps = 1e-6f;
+        bool no_state = false;  // null state pointers
+        bool extreme = false;   // zero keys and queries, large values, decay and write strength near 0 and 1
+    };
     auto run_fused_case = [&](gdn::HeadMap hm, int tokens, int sms, bool strided_ba,
-                              int extra_qkv_pad = 0) {
+                              int extra_qkv_pad = 0, int cc = 0, Edge edge = {}) {
         gdn::Shape s{};
+        s.k_heads = edge.k_heads;
+        s.v_heads = edge.v_heads;
+        s.rms_eps = edge.eps;
         s.head_map = hm;
         const int qkv_dim = s.qkv_dim();
         const int val_dim = s.value_dim();
@@ -2826,18 +2841,37 @@ bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
             (strided_ba ? (qkv_dim + val_dim + 2 * s.v_heads) : qkv_dim) + extra_qkv_pad;
         const int ba_stride = strided_ba ? row_stride : (2 * s.v_heads);
 
-        const std::vector<float> qkv_dense =
+        std::vector<float> qkv_dense =
             randn_bf16(rng, static_cast<std::size_t>(tokens) * qkv_dim, 0.5);
         const std::vector<float> conv_w =
             randn(rng, static_cast<std::size_t>(qkv_dim) * s.conv_k, 0.4);
-        const std::vector<float> c0 = randn(rng, s.conv_state_elems(), 0.4);
-        const std::vector<float> s0 = randn(rng, s.recurrent_state_elems(), 0.12);
-        const std::vector<float> a_f32 =
+        std::vector<float> c0 = randn(rng, s.conv_state_elems(), 0.4);
+        std::vector<float> s0 = randn(rng, s.recurrent_state_elems(), 0.12);
+        std::vector<float> a_f32 =
             randn_bf16(rng, static_cast<std::size_t>(tokens) * s.v_heads, 0.7);
-        const std::vector<float> b_f32 =
+        std::vector<float> b_f32 =
             randn_bf16(rng, static_cast<std::size_t>(tokens) * s.v_heads, 0.9);
         const std::vector<float> a_log = randn(rng, s.v_heads, 0.5, -1.2);
         const std::vector<float> dt_bias = randn(rng, s.v_heads, 0.4, 0.1);
+
+        if (edge.no_state) {
+            std::fill(c0.begin(), c0.end(), 0.0f);
+            std::fill(s0.begin(), s0.end(), 0.0f);
+        }
+        if (edge.extreme) {
+            for (int t = 0; t < tokens; ++t) {
+                for (int c = 0; c < qkv_dim; ++c) {
+                    float& x = qkv_dense[static_cast<std::size_t>(t) * qkv_dim + c];
+                    if (c >= 2 * s.key_dim()) x *= (c / 64) % 2 ? 1024.0f : 1.0f;
+                    else if ((t / 8) % 3 == 1) x = 0.0f;  // eight tokens in a row, so that the convolution gives zeros too
+                }
+                for (int h = 0; h < s.v_heads; ++h) {
+                    const std::size_t i = static_cast<std::size_t>(t) * s.v_heads + h;
+                    a_f32[i] = h % 4 == 0 ? -20.0f : h % 4 == 1 ? 20.0f : a_f32[i];
+                    b_f32[i] = (h / 4) % 4 == 0 ? -20.0f : (h / 4) % 4 == 1 ? 20.0f : b_f32[i];
+                }
+            }
+        }
 
         std::vector<float> g_f32(static_cast<std::size_t>(tokens) * s.v_heads);
         std::vector<float> beta_f32(static_cast<std::size_t>(tokens) * s.v_heads);
@@ -2896,7 +2930,7 @@ bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
                           {.qkv = qkv_p,
                            .qkv_stride = row_stride,
                            .conv_w = d_cw.get(),
-                           .conv_state_in = d_cs.get(),
+                           .conv_state_in = edge.no_state ? nullptr : d_cs.get(),
                            .conv_state_out = d_cs.get(),
                            .a = a_p,
                            .b = b_p,
@@ -2904,11 +2938,12 @@ bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
                            .a_log = d_alog.get(),
                            .dt_bias = d_dt.get(),
                            .a_is_neg_exp = false,
-                           .state_in = d_rs.get(),
-                           .state_out = d_rs.get(),
+                           .state_in = edge.no_state ? nullptr : d_rs.get(),
+                           .state_out = edge.no_state ? nullptr : d_rs.get(),
                            .out = reinterpret_cast<__nv_bfloat16*>(d_out.get()),
                            .tokens = tokens,
                            .sms = sms,
+                           .cc = cc,
                            .workspace = d_ws.get(),
                            .workspace_bytes = ws_bytes},
                           ctx.stream.get());
@@ -2925,13 +2960,17 @@ bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
             const double rs_cos = cosine(got_rs, ref_rs);
             const double rs_abs = max_abs(got_rs, ref_rs);
             const double cs_abs = max_abs(got_cs, ref_cs);
-            const bool pass = (out_cos > 0.9999 && out_abs < 2e-2 && rs_cos > 0.9999 &&
-                               rs_abs < 2e-2 && cs_abs < 1e-5);
-            std::printf("%s prefill_conv %s T=%d sms=%d strided=%d pad=%d: out(cos=%.6f abs=%.4g) "
-                        "state(cos=%.6f abs=%.4g) conv_s(abs=%.2g)\n",
-                        pass ? "PASS" : "FAIL", hm == gdn::HeadMap::tiled ? "tiled" : "grouped",
-                        tokens, sms, int(strided_ba), extra_qkv_pad, out_cos, out_abs, rs_cos,
-                        rs_abs, cs_abs);
+            double out_max = 0.0, rs_max = 0.0;
+            for (double v : ref_out) out_max = std::max(out_max, std::fabs(v));
+            for (double v : ref_rs) rs_max = std::max(rs_max, std::fabs(v));
+            const double out_rel = out_abs / out_max, rs_rel = rs_abs / rs_max;
+            const bool pass = out_cos > 0.9999 && out_rel < 1e-2 && cs_abs < 1e-5 &&
+                              (edge.no_state || (rs_cos > 0.9999 && rs_rel < 1e-2));
+            std::printf("%s prefill_conv %s cc=%d T=%d sms=%d strided=%d pad=%d: heads=%d/%d eps=%.0e null=%d extreme=%d out(cos=%.6f rel=%.4g) "
+                        "state(cos=%.6f rel=%.4g) conv_s(abs=%.2g)\n",
+                        pass ? "PASS" : "FAIL", hm == gdn::HeadMap::tiled ? "tiled" : "grouped", cc,
+                        tokens, sms, int(strided_ba), extra_qkv_pad, s.k_heads, s.v_heads, s.rms_eps,
+                        int(edge.no_state), int(edge.extreme), out_cos, out_rel, rs_cos, rs_rel, cs_abs);
             ok &= pass;
         };
         if (tokens <= 512) {
@@ -2963,12 +3002,30 @@ bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
         }
     };
 
+    if (ctx.facts.cc_major < 8) {  // the V100 kernels as well
+        for (const int tokens : {1, 31, 32, 33, 96, 512}) {
+            const auto hm = tokens % 2 == 0 ? gdn::HeadMap::tiled : gdn::HeadMap::grouped;
+            run_fused_case(hm, tokens, ctx.facts.sms, tokens > 32, tokens == 33 ? 4 : 0, 70);
+        }
+        run_fused_case(gdn::HeadMap::tiled, 4096, ctx.facts.sms, true, 0, 70);
+    }
     run_fused_case(gdn::HeadMap::grouped, 16, 128, false);
     run_fused_case(gdn::HeadMap::grouped, 73, 128, false, 4);
     run_fused_case(gdn::HeadMap::tiled, 64, 170, true);
     run_fused_case(gdn::HeadMap::grouped, 512, 170, true);
     run_fused_case(gdn::HeadMap::grouped, 4096, 128, true);
     run_fused_case(gdn::HeadMap::tiled, 4096, 170, true);
+    for (int cc : {0, 70}) {
+        const auto tiled = gdn::HeadMap::tiled, grouped = gdn::HeadMap::grouped;
+        run_fused_case(grouped, 70, 72, false, 0, cc, {.k_heads = 8, .v_heads = 24});
+        run_fused_case(tiled, 41, 72, true, 0, cc, {.k_heads = 8, .v_heads = 32});
+        run_fused_case(tiled, 64, 72, false, 0, cc, {.k_heads = 16, .v_heads = 16});
+        run_fused_case(tiled, 1, 72, true, 0, cc, {.k_heads = 16, .v_heads = 48});
+        run_fused_case(tiled, 512, 72, false, 0, cc, {.k_heads = 16, .v_heads = 48});
+        run_fused_case(tiled, 50, 72, false, 0, cc, {.eps = 0.0f, .no_state = true});
+        run_fused_case(tiled, 100, 72, true, 0, cc, {.extreme = true});
+        run_fused_case(grouped, 256, 72, false, 0, cc, {.extreme = true});
+    }
 
     {
         gdn::Shape s{};
@@ -3009,60 +3066,63 @@ bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
         const DeltaRef dref = delta_rule_ref(s, qkv_conv_f32, qkv_dim, 0, s.key_dim(),
                                              2 * s.key_dim(), g_f32, beta_f32, &s0, k_total);
 
-        DeviceArray<uint16_t> d_qkv(to_bf16(qkv_dense));
-        DeviceArray<uint16_t> d_a(to_bf16(a_f32));
-        DeviceArray<uint16_t> d_b(to_bf16(b_f32));
-        DeviceArray<float> d_cw(conv_w);
-        DeviceArray<float> d_cs(c0);
-        DeviceArray<float> d_rs(s0);
-        DeviceArray<float> d_neg_a(neg_exp_a);
-        DeviceArray<float> d_dt(dt_bias);
-        DeviceArray<uint16_t> d_out(static_cast<std::size_t>(k_total) * val_dim);
-        const std::size_t ws_bytes = gdn::prefill_conv_workspace_bytes(s, k_total);
-        DeviceArray<uint8_t> d_ws(ws_bytes);
+        for (int cc : {0, 70}) {
+            DeviceArray<uint16_t> d_qkv(to_bf16(qkv_dense));
+            DeviceArray<uint16_t> d_a(to_bf16(a_f32));
+            DeviceArray<uint16_t> d_b(to_bf16(b_f32));
+            DeviceArray<float> d_cw(conv_w);
+            DeviceArray<float> d_cs(c0);
+            DeviceArray<float> d_rs(s0);
+            DeviceArray<float> d_neg_a(neg_exp_a);
+            DeviceArray<float> d_dt(dt_bias);
+            DeviceArray<uint16_t> d_out(static_cast<std::size_t>(k_total) * val_dim);
+            const std::size_t ws_bytes = gdn::prefill_conv_workspace_bytes(s, k_total);
+            DeviceArray<uint8_t> d_ws(ws_bytes);
 
-        int off = 0;
-        for (int len : splits) {
-            gdn::prefill_conv(
-                s,
-                {.qkv = reinterpret_cast<const __nv_bfloat16*>(d_qkv.get()) +
-                        static_cast<std::size_t>(off) * qkv_dim,
-                 .qkv_stride = qkv_dim,
-                 .conv_w = d_cw.get(),
-                 .conv_state_in = d_cs.get(),
-                 .conv_state_out = d_cs.get(),
-                 .a = reinterpret_cast<const __nv_bfloat16*>(d_a.get()) +
-                      static_cast<std::size_t>(off) * s.v_heads,
-                 .b = reinterpret_cast<const __nv_bfloat16*>(d_b.get()) +
-                      static_cast<std::size_t>(off) * s.v_heads,
-                 .ba_stride = s.v_heads,
-                 .a_log = d_neg_a.get(),
-                 .dt_bias = d_dt.get(),
-                 .a_is_neg_exp = true,
-                 .state_in = d_rs.get(),
-                 .state_out = d_rs.get(),
-                 .out = reinterpret_cast<__nv_bfloat16*>(d_out.get()) +
-                        static_cast<std::size_t>(off) * val_dim,
-                 .tokens = len,
-                 .sms = 170,
-                 .workspace = d_ws.get(),
-                 .workspace_bytes = ws_bytes},
-                ctx.stream.get());
-            off += len;
+            int off = 0;
+            for (int len : splits) {
+                gdn::prefill_conv(
+                    s,
+                    {.qkv = reinterpret_cast<const __nv_bfloat16*>(d_qkv.get()) +
+                            static_cast<std::size_t>(off) * qkv_dim,
+                     .qkv_stride = qkv_dim,
+                     .conv_w = d_cw.get(),
+                     .conv_state_in = d_cs.get(),
+                     .conv_state_out = d_cs.get(),
+                     .a = reinterpret_cast<const __nv_bfloat16*>(d_a.get()) +
+                          static_cast<std::size_t>(off) * s.v_heads,
+                     .b = reinterpret_cast<const __nv_bfloat16*>(d_b.get()) +
+                          static_cast<std::size_t>(off) * s.v_heads,
+                     .ba_stride = s.v_heads,
+                     .a_log = d_neg_a.get(),
+                     .dt_bias = d_dt.get(),
+                     .a_is_neg_exp = true,
+                     .state_in = d_rs.get(),
+                     .state_out = d_rs.get(),
+                     .out = reinterpret_cast<__nv_bfloat16*>(d_out.get()) +
+                            static_cast<std::size_t>(off) * val_dim,
+                     .tokens = len,
+                     .sms = 170,
+                     .cc = cc,
+                     .workspace = d_ws.get(),
+                     .workspace_bytes = ws_bytes},
+                    ctx.stream.get());
+                off += len;
+            }
+            ctx.sync();
+
+            const double out_cos = cosine(bf16_download(d_out), dref.out);
+            const double out_abs = max_abs(bf16_download(d_out), dref.out);
+            const double rs_cos = cosine(d_rs.download(), dref.state);
+            const double rs_abs = max_abs(d_rs.download(), dref.state);
+            const double cs_abs = max_abs(d_cs.download(), cref.state);
+            const bool pass = (out_cos > 0.9999 && out_abs < 1e-3 && rs_cos > 0.9999 &&
+                               rs_abs < 5e-3 && cs_abs < 1e-5);
+            std::printf("%s prefill_conv multi-chunk carry cc=%d T=512 (6 splits): out(cos=%.6f abs=%.4g) "
+                        "state(cos=%.6f abs=%.4g) conv_s(abs=%.2g)\n",
+                        pass ? "PASS" : "FAIL", cc, out_cos, out_abs, rs_cos, rs_abs, cs_abs);
+            ok &= pass;
         }
-        ctx.sync();
-
-        const double out_cos = cosine(bf16_download(d_out), dref.out);
-        const double out_abs = max_abs(bf16_download(d_out), dref.out);
-        const double rs_cos = cosine(d_rs.download(), dref.state);
-        const double rs_abs = max_abs(d_rs.download(), dref.state);
-        const double cs_abs = max_abs(d_cs.download(), cref.state);
-        const bool pass = (out_cos > 0.9999 && out_abs < 2e-2 && rs_cos > 0.9999 &&
-                           rs_abs < 2e-2 && cs_abs < 1e-5);
-        std::printf("%s prefill_conv multi-chunk carry T=512 (6 splits): out(cos=%.6f abs=%.4g) "
-                    "state(cos=%.6f abs=%.4g) conv_s(abs=%.2g)\n",
-                    pass ? "PASS" : "FAIL", out_cos, out_abs, rs_cos, rs_abs, cs_abs);
-        ok &= pass;
     }
 
     for (int v_heads : {8, 16, 32, 64}) {
@@ -3217,6 +3277,8 @@ int main(int argc, char** argv) {
                 ok &= test_prefill(ctx, rng, hm, fp16);
             }
         }
+        ok &= test_gates_and_recurrent(ctx, rng, gdn::HeadMap::tiled, false, 48);  // Qwen3.8-27B: three value heads per key head
+        ok &= test_prefill(ctx, rng, gdn::HeadMap::tiled, false, 48);
         ok &= test_rms_norm_gated_sigmoid(ctx, rng);
         ok &= test_strided_and_fused_norm_gated(ctx, rng);
         ok &= test_commit_all_layers_dev_count(ctx, rng);

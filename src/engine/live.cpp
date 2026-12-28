@@ -190,7 +190,7 @@ class LiveEngine final : public Engine {
 #endif
 
         models::RuntimeConfig cfg =
-            make_runtime_config(selection, resolved.options.use_pruned_unembed);
+            make_runtime_config(selection, resolved.options.use_pruned_unembed.value_or(true));
         edit::Plan edit_plan = edit::upload(selection.edit, nullptr, cfg.model);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 

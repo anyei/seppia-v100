@@ -2,6 +2,7 @@
 
 #include "seppia/types.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -13,14 +14,20 @@ struct Params {
     int sinkhorn_iters = 20;
     float rms_eps = 1e-20f;
     float sinkhorn_eps = 1e-6f;
+    bool fn_is_f32 = false;  // the mixing matrix is f32 instead of bf16
 };
 
 static_assert(std::is_trivially_copyable_v<Params>);
 static_assert(!std::is_polymorphic_v<Params>);
 
-void compute_mixes(const void* x_bf16, int tokens, const void* hc_fn_bf16,
+// Floats of scratch memory for compute_mixes.
+constexpr std::size_t mix_scratch_floats(int tokens, int hc_count) noexcept {
+    return static_cast<std::size_t>(tokens) * static_cast<std::size_t>((2 * hc_count + hc_count * hc_count + 1) * hc_count);
+}
+
+void compute_mixes(const void* x_bf16, int tokens, const void* hc_fn,
                    const float* hc_alpha_f32, const float* hc_bias_f32, float* pre_out_f32,
-                   float* post_out_f32, float* comb_out_f32, const Params& params, Stream stream);
+                   float* post_out_f32, float* comb_out_f32, float* scratch_f32, const Params& params, Stream stream);
 
 void pre_collapse(const void* x_bf16, const float* pre_mix_f32, int tokens, int hidden,
                   int hc_count, void* out_bf16, Stream stream);

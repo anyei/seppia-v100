@@ -93,7 +93,8 @@ constexpr MtpRingSizing plan_mtp_ring_ctx(int fitted_ctx_tokens, int min_ctx_tok
                                           int page_tokens, std::size_t bytes_per_page,
                                           std::size_t usable_vram_bytes,
                                           std::size_t total_vram_bytes,
-                                          int target_extra_slots = 15) noexcept {
+                                          int target_extra_slots = 15,
+                                          std::size_t pending_h_bytes = 0) noexcept {
     const int eff_page = page_tokens > 0 ? page_tokens : 16;
     const int eff_min = math::align_up(std::max(min_ctx_tokens, eff_page), eff_page);
     const int eff_max = math::align_up(std::max(fitted_ctx_tokens, eff_min), eff_page);
@@ -120,7 +121,18 @@ constexpr MtpRingSizing plan_mtp_ring_ctx(int fitted_ctx_tokens, int min_ctx_tok
 
     const int eff_extra_slots = std::max(1, target_extra_slots);
     const std::size_t per_slot_budget = extra_budget / static_cast<std::size_t>(eff_extra_slots);
-    const std::size_t fit_extra = per_slot_budget / bytes_per_page;
+    // A slot also holds its pending row, its page table and plane padding (mtp_extra_slot_bytes).
+    // Without them here, the pool can fit one slot fewer than was asked for.
+    const std::size_t slot_fixed =
+        pending_h_bytes > 0
+            ? math::align_up(pending_h_bytes, k_mtp_pool_align_bytes) +
+                  math::align_up(static_cast<std::size_t>(slot0_pages) * sizeof(int32_t),
+                                 k_mtp_pool_align_bytes) +
+                  std::size_t{4} * k_mtp_pool_align_bytes
+            : std::size_t{0};
+    const std::size_t fit_extra =
+        (per_slot_budget > slot_fixed ? per_slot_budget - slot_fixed : std::size_t{0}) /
+        bytes_per_page;
     const int extra_pages = static_cast<int>(
         std::clamp<std::size_t>(fit_extra, static_cast<std::size_t>(min_pages),
                                 static_cast<std::size_t>(slot0_pages)));

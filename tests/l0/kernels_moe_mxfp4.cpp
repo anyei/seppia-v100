@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -260,6 +261,147 @@ void run_decode_case(const GpuContext& ctx, int hidden, int inter, int experts, 
     if (!m1_row0.empty() && !m4_row0.empty()) {
         std::vector<double> m1_d(m1_row0.begin(), m1_row0.end());
         SEPPIA_TEST_CHECK(rel_l2_err(m4_row0, m1_d) < 1e-4);
+    }
+}
+
+// Up matrices alone, sizes of NemoChonk: against fp64 before the activation's rounding matters, the same bits alone and in a batch, skipped
+// experts left alone, a NaN stays one. With `times` > 0: only the time.
+// spike: one input is far larger than the others (alone, because it hides every other error in the sum).
+void test_up_sm70(const GpuContext& ctx, int k_hidden, int inter, bool extreme_ue8m0, int times, int k_m = 4, bool spike = false, float clamp = 0.0f) {
+    constexpr int k_experts = 40, k_top = 10;
+    const int row_bytes = k_hidden / 32 * 17;
+    LockGen gen(0x4F4D7768ULL + static_cast<uint64_t>(inter));
+    const auto h_w = make_mxfp4_matrix(gen, k_experts * inter, k_hidden, extreme_ue8m0);
+    DeviceArray<uint8_t> d_w(h_w);
+    weights::Expert ex{};
+    ex.w13 = d_w.get();
+    ex.w13_format = weights::ExpertFormat::mxfp4;
+    ex.w2_format = weights::ExpertFormat::mxfp4;
+    ex.gate_up = weights::GateUpLayout::nongated;
+    kmoe::Shape shape{};
+    shape.hidden = k_hidden;
+    shape.inter = inter;
+    shape.experts = k_experts;
+    shape.top_k = k_top;
+    shape.act = kmoe::MoeAct::squared_relu_tanh;
+    shape.act_clamp = clamp;
+    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+
+    auto h_xf = gen.vec_bf16(static_cast<std::size_t>(k_m) * k_hidden, 0.5f);
+    for (int h = 0; h < 32; ++h) {
+        h_xf[static_cast<std::size_t>(64 + h)] = 0.0f;                                                // a group of zeros
+        h_xf[static_cast<std::size_t>(96 + h)] = h == 5 && spike ? 900.0f : h_xf[static_cast<std::size_t>(96 + h)];  // one large value beside small ones
+    }
+    std::vector<uint16_t> h_x(h_xf.size());
+    for (std::size_t i = 0; i < h_xf.size(); ++i) h_x[i] = f32_to_bf16(h_xf[i]);
+    std::vector<int32_t> h_idx(static_cast<std::size_t>(k_m) * k_top);
+    for (int i = 0; i < k_m * k_top; ++i) h_idx[static_cast<std::size_t>(i)] = i % 13 == 7 ? -1 : (i * 7 + 3) % k_experts;
+    const auto go = [&](const std::vector<uint16_t>& x, const std::vector<int32_t>& idx, int m) {
+        DeviceArray<uint16_t> d_x(x), d_out(static_cast<std::size_t>(m) * k_top * inter);
+        DeviceArray<int32_t> d_idx(idx);
+        d_out.poison(0xA5, ctx.stream.get());
+        kmoe::up(d_x.get(), m, d_idx.get(), ex, d_out.get(), pol, ctx.stream.get(), shape, nullptr, nullptr);
+        ctx.sync();
+        return d_out.download();
+    };
+    if (times > 0) {
+        for (int m : {1, 2, 3, 4}) {
+            std::vector<int32_t> all(static_cast<std::size_t>(m) * k_top);
+            for (std::size_t i = 0; i < all.size(); ++i) all[i] = static_cast<int32_t>((i * 7 + 3) % k_experts);
+            DeviceArray<uint16_t> d_x(h_x), d_out(static_cast<std::size_t>(m) * k_top * inter);
+            DeviceArray<int32_t> d_idx(all);
+            const auto run = [&](int n) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < n; ++i) kmoe::up(d_x.get(), m, d_idx.get(), ex, d_out.get(), pol, ctx.stream.get(), shape, nullptr, nullptr);
+                ctx.sync();
+                return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / n;
+            };
+            kmoe::LaunchPolicy general = pol;
+            general.cc = 80;
+            const auto run_general = [&](int n) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < n; ++i) kmoe::up(d_x.get(), m, d_idx.get(), ex, d_out.get(), general, ctx.stream.get(), shape, nullptr, nullptr);
+                ctx.sync();
+                return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / n;
+            };
+            run_general(20);
+            const double us_general = run_general(times);
+            run(20);
+            const double us = run(times);
+            std::printf("  up %d x %d, %d tokens: %.1f us (kernel of the other cards %.1f us), %.0f GB/s\n", inter, k_hidden, m, us, us_general, m * k_top * static_cast<double>(inter) * row_bytes / us / 1e3);
+        }
+        return;
+    }
+    const auto w = dequant_mxfp4_f64(h_w, k_experts * inter, k_hidden);
+    const auto got = go(h_x, h_idx, k_m);
+    kmoe::LaunchPolicy other = pol;
+    other.cc = 80;  // the kernel of the other cards; it runs here too
+    DeviceArray<uint16_t> d_x(h_x), d_other(got.size());
+    DeviceArray<int32_t> d_idx(h_idx);
+    kmoe::up(d_x.get(), k_m, d_idx.get(), ex, d_other.get(), other, ctx.stream.get(), shape, nullptr, nullptr);
+    ctx.sync();
+    const auto theirs = d_other.download();
+    double worst = 0.0, worst_other = 0.0, y_off = 0.0;  // of the experts of all tokens, each by itself
+    std::size_t differ = 0, count = 0;
+    for (int s = 0; s < k_m * k_top; ++s) {
+        double err = 0.0, err_other = 0.0, sum = 0.0;
+        const int e = h_idx[static_cast<std::size_t>(s)];
+        for (int i = 0; i < inter; ++i) {
+            const uint16_t have = got[static_cast<std::size_t>(s) * inter + i];
+            if (e < 0) {
+                SEPPIA_TEST_EQ(have, uint16_t{0xA5A5});
+                continue;
+            }
+            SEPPIA_TEST_CHECK(std::isfinite(bf16_to_f32(have)));  // the comparisons below do not see a NaN
+            double y = 0.0;
+            for (int h = 0; h < k_hidden; ++h) {
+                y += static_cast<double>(bf16_to_f32(h_x[static_cast<std::size_t>(s / k_top) * k_hidden + h])) *
+                     w[(static_cast<std::size_t>(e) * inter + i) * k_hidden + h];
+            }
+            const double limited = clamp > 0.0f ? clamp * std::tanh(y / clamp) : y, ref = y > 0.0 ? limited * limited : 0.0, d = static_cast<double>(bf16_to_f32(have)) - ref;
+            const uint16_t old = theirs[static_cast<std::size_t>(s) * inter + i];
+            const double d2 = static_cast<double>(bf16_to_f32(old)) - ref;
+            differ += have != old;
+            ++count;
+            if (clamp == 0.0f) y_off = std::max(y_off, std::abs(std::sqrt(static_cast<double>(bf16_to_f32(have))) - std::max(y, 0.0)) / std::max(1.0, std::abs(y)));
+            err += d * d;
+            err_other += d2 * d2;
+            sum += ref * ref;
+        }
+        if (e >= 0) worst = std::max(worst, std::sqrt(err / sum)), worst_other = std::max(worst_other, std::sqrt(err_other / sum));
+    }
+    std::printf("  up %d x %d, %d tokens%s%s: largest error of an expert %.2e (other kernel %.2e), of a value before the square %.2e, other bits %.3f %%\n", inter, k_hidden, k_m, extreme_ue8m0 ? ", extreme scales" : "",
+                spike ? ", one large input" : "", worst, worst_other, y_off, 100.0 * static_cast<double>(differ) / static_cast<double>(count));
+
+    // A block whose scale is "not a number" (255) spoils its own inner value and no other. The first group of a row, one in the middle, the last.
+    {
+        auto h_bad = h_w;
+        const int e = h_idx[0];
+        for (int g : {0, 11, k_hidden / 32 - 1}) h_bad[(static_cast<std::size_t>(e) * inter + 40 + g) * row_bytes + static_cast<std::size_t>(g) * 17] = 0xFF;
+        DeviceArray<uint8_t> d_bad(h_bad);
+        ex.w13 = d_bad.get();
+        const auto bad = go(h_x, h_idx, k_m);
+        ex.w13 = d_w.get();
+        for (int i = 0; i < inter; ++i) {
+            if (i == 40 || i == 51 || i == 39 + k_hidden / 32) SEPPIA_TEST_CHECK(std::isnan(bf16_to_f32(bad[static_cast<std::size_t>(i)])));
+            else SEPPIA_TEST_EQ(bad[static_cast<std::size_t>(i)], got[static_cast<std::size_t>(i)]);
+        }
+    }
+    SEPPIA_TEST_CHECK(worst < 0.01);
+    SEPPIA_TEST_CHECK(worst < 1.02 * worst_other + 1e-6);  // bf16 rounds the sum before it is squared, and the square
+    for (int t = 0; t < k_m; ++t) {
+        const auto x1 = std::vector<uint16_t>(h_x.begin() + t * k_hidden, h_x.begin() + (t + 1) * k_hidden);
+        const auto alone = go(x1, std::vector<int32_t>(h_idx.begin() + t * k_top, h_idx.begin() + (t + 1) * k_top), 1);
+        SEPPIA_TEST_CHECK(std::equal(alone.begin(), alone.end(), got.begin() + static_cast<std::ptrdiff_t>(t) * k_top * inter));
+    }
+    for (const int at : {70, k_hidden - 5}) {
+        for (const uint16_t value : {uint16_t{0x7FC0}, uint16_t{0x7F80}}) {  // NaN, infinity
+            auto x_bad = std::vector<uint16_t>(h_x.begin(), h_x.begin() + k_hidden);
+            x_bad[static_cast<std::size_t>(at)] = value;
+            const auto bad = go(x_bad, std::vector<int32_t>(h_idx.begin(), h_idx.begin() + k_top), 1);
+            const bool all = value == 0x7FC0 || inter % 128 == 0;  // the general kernel gives infinity a value where it can
+            for (int row = 0; row < (all ? inter : 0); ++row) SEPPIA_TEST_CHECK(std::isnan(bf16_to_f32(bad[static_cast<std::size_t>(row)])));
+        }
     }
 }
 
@@ -836,8 +978,8 @@ void test_unhappy_paths(const GpuContext& ctx) {
     const kmoe::Shape sh_ng{4096, 1536, 8, 4, false, 0.0f, kmoe::MoeAct::squared_relu_tanh, 16.0f};
     const kmoe::Shape sh_bad_k{192, 256, 4, 2, false};
     const kmoe::Shape sh_bad_n{256, 192, 4, 2, false, 0.0f, kmoe::MoeAct::squared_relu_tanh, 16.0f};
-    kmoe::LaunchPolicy pol_sm75 = pol;
-    pol_sm75.cc = 75;
+    kmoe::LaunchPolicy pol_old = pol;
+    pol_old.cc = 60;
     SEPPIA_TEST_CHECK(
         kmoe::wgemm_q8_supported(weights::ExpertFormat::mxfp4, weights::GateUpLayout::split, true,
                                  pol, sh_ok));
@@ -855,7 +997,7 @@ void test_unhappy_paths(const GpuContext& ctx) {
     SEPPIA_TEST_CHECK(!kmoe::wgemm_q8_supported(
         weights::ExpertFormat::mxfp4, weights::GateUpLayout::nongated, true, pol, sh_bad_n));
     SEPPIA_TEST_CHECK(!kmoe::wgemm_q8_supported(
-        weights::ExpertFormat::mxfp4, weights::GateUpLayout::split, true, pol_sm75, sh_ok));
+        weights::ExpertFormat::mxfp4, weights::GateUpLayout::split, true, pol_old, sh_ok));
 
     weights::Expert mis_ex{};
     mis_ex.w13 = reinterpret_cast<const void*>(0x1001);
@@ -1074,7 +1216,7 @@ void test_nn_moe_prefill_dispatch(const GpuContext& ctx) {
         std::fprintf(stderr, "FAIL nn::MoE::prefill mxfp4 rel=%.5f cos=%.6f peak=%zu\n",
                      m.rel_l2, m.cos_sim, mctx.peak_bytes);
     }
-    if (ctx.facts.cc() >= 80 && ctx.facts.cc() < 120) {
+    if (ctx.facts.cc() >= 70 && ctx.facts.cc() < 120) {
         const std::size_t q8_extra =
             static_cast<std::size_t>(tokens * top_k) * inter +
             static_cast<std::size_t>(tokens * top_k) * (inter / 32) * 2 * sizeof(float);
@@ -1755,6 +1897,88 @@ void test_mxfp4_col_g32_repack_and_dequant(const GpuContext& ctx) {
     SEPPIA_TEST_CHECK(got_u16 == ref_u16);
 }
 
+// V100: experts of NemoChonk's shape while writing. Every token must get the bits the kernel for one token gives it.
+void test_mxfp4_decode_sm70(const GpuContext& ctx, bool time) {
+    if (ctx.facts.cc_major != 7) return;
+    LockGen gen(0x4F4D6370ULL);
+    const int hidden = 768, inter = time ? 4096 : 512, experts = time ? 64 : 24, top_k = 10;
+    DeviceArray<uint8_t> d_up(make_mxfp4_matrix(gen, experts * inter, hidden, true));
+    DeviceArray<uint8_t> d_down(repack_mxfp4_row_to_col_g32_host(make_mxfp4_matrix(gen, experts * hidden, inter, true), experts, hidden, inter));
+    weights::Expert ex{};
+    ex.w13 = d_up.get();
+    ex.w13_format = weights::ExpertFormat::mxfp4;
+    ex.w13_layout = weights::ExpertLayout::row_major;
+    ex.w2 = d_down.get();
+    ex.w2_format = weights::ExpertFormat::mxfp4;
+    ex.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
+    ex.gate_up = weights::GateUpLayout::nongated;
+    kmoe::Shape shape{};
+    shape.hidden = hidden;
+    shape.inter = inter;
+    shape.experts = experts;
+    shape.top_k = top_k;
+    shape.act = kmoe::MoeAct::squared_relu_tanh;
+    shape.act_clamp = 16.0f;
+    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    kmoe::LaunchPolicy old = pol;
+    old.cc = 80;  // the kernels of the other cards; they run here too (up: compared in test_up_768)
+    const auto wb = kmoe::workspace_bytes(pol, 32, 0, shape);
+    DeviceArray<uint8_t> d_scratch(std::max<std::size_t>(wb.scratch_bytes, std::size_t{32} * 20u * hidden * sizeof(float)));
+    DeviceArray<uint32_t> d_counters(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 128));
+    d_counters.zero(ctx.stream.get());
+    const kmoe::Workspace ws{d_scratch.get(), d_scratch.bytes(), d_counters.get(), d_counters.bytes()};
+    if (time) std::printf("  scratch in the engine: %zu bytes, 32 tokens need %d\n", wb.scratch_bytes, 32 * 20 * hidden * 4);
+    for (const int m : {1, 2, 3, 4, 6, 8, 17, 32}) {
+        const int slots = m * top_k;
+        std::vector<uint16_t> h_x(static_cast<std::size_t>(m) * hidden), h_act(static_cast<std::size_t>(slots) * inter, 0u);
+        for (auto& v : h_x) v = f32_to_bf16((static_cast<float>(gen.next() & 1023u) - 512.0f) / 700.0f);
+        for (int s = 0; s < slots; ++s) {
+            const uint32_t dense = (s % 5) * 25u;  // share of values that are not zero: 0 to all
+            for (int i = 0; i < inter; ++i) {
+                if (gen.next() % 100u < (time ? 18u : dense)) h_act[static_cast<std::size_t>(s) * inter + i] = f32_to_bf16(static_cast<float>(gen.next() & 1023u) / 340.0f);
+            }
+        }
+        std::vector<int32_t> h_idx(static_cast<std::size_t>(slots));
+        std::vector<float> h_wts(h_idx.size());
+        for (int s = 0; s < slots; ++s) {
+            h_idx[s] = !time && s % 13 == 7 ? -1 : static_cast<int32_t>((s % top_k * 7 + s / top_k * 3) % experts);
+            h_wts[s] = 0.05f + 0.013f * static_cast<float>(s % top_k);
+        }
+        DeviceArray<uint16_t> d_x(h_x), d_act(h_act), d_u(h_act.size()), d_u1(h_act.size());
+        DeviceArray<int32_t> d_idx(h_idx);
+        DeviceArray<float> d_wts(h_wts), d_d(h_x.size()), d_d1(h_x.size());
+        for (auto* const a : {&d_u, &d_u1}) a->zero(ctx.stream.get());
+        const auto up = [&](const kmoe::LaunchPolicy& p, int first, int n, uint16_t* to) {
+            kmoe::up(d_x.get() + static_cast<std::size_t>(first) * hidden, n, d_idx.get() + first * top_k, ex,
+                     to + static_cast<std::size_t>(first) * top_k * inter, p, ctx.stream.get(), shape);
+        };
+        const auto down = [&](const kmoe::LaunchPolicy& p, int first, int n, float* to) {
+            kmoe::down(d_act.get() + static_cast<std::size_t>(first) * top_k * inter, n, d_idx.get() + first * top_k, d_wts.get() + first * top_k,
+                       ex, nullptr, nullptr, to + static_cast<std::size_t>(first) * hidden, nullptr, ws, p, ctx.stream.get(), shape);
+        };
+        up(pol, 0, m, d_u.get());
+        down(pol, 0, m, d_d.get());
+        for (int t = 0; t < m; ++t) {
+            up(pol, t, 1, d_u1.get());
+            down(old, t, 1, d_d1.get());
+        }
+        ctx.sync();
+        SEPPIA_TEST_CHECK(d_u.download() == d_u1.download());
+        SEPPIA_TEST_CHECK(d_d.download() == d_d1.download());
+        if (!time) continue;
+        const auto us = [&](auto&& f) {
+            f();
+            ctx.sync();
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 200; ++i) f();
+            ctx.sync();
+            return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 200;
+        };
+        std::printf("  %2d tokens: up %6.1f -> %6.1f us, down %6.1f -> %6.1f us\n", m, us([&] { up(old, 0, m, d_u1.get()); }), us([&] { up(pol, 0, m, d_u.get()); }),
+                    us([&] { down(old, 0, m, d_d1.get()); }), us([&] { down(pol, 0, m, d_d.get()); }));
+    }
+}
+
 void test_mxfp4_down_sparse_col_bitexact(const GpuContext& ctx) {
     LockGen gen(0x4F4D6322ULL);
     const int hidden = 768;
@@ -1952,18 +2176,155 @@ void test_wgemm_mxfp4_col_g32_prefill(const GpuContext& ctx) {
     }
 }
 
+// V100: the reading kernels of experts without a gate against exact sums, and a pair of a small tile the same as in a large one.
+void test_wgemm_nongated_sm70(const GpuContext& ctx) {
+    if (ctx.facts.cc_major != 7) return;
+    LockGen gen(0x4F4D6371ULL);
+    const int hidden = 768, inter = 1024, experts = 6, top_k = 3;
+    auto h_up = make_mxfp4_matrix(gen, experts * inter, hidden, true), h_down = make_mxfp4_matrix(gen, experts * hidden, inter, true);
+    for (auto* const w : {&h_up, &h_down}) {  // the file has some blocks of next to nothing, down to exponent byte 61
+        for (std::size_t b = 0; b < w->size(); b += 17) {
+            (*w)[b] = b / 17 % 37 == 0 ? static_cast<uint8_t>(61 + b / 629 % 43) : std::min<uint8_t>((*w)[b], 128);  // 128: the kernels' limit
+        }
+    }
+    DeviceArray<uint8_t> d_up(h_up), d_down(h_down), d_col(repack_mxfp4_row_to_col_g32_host(h_down, experts, hidden, inter));
+    std::vector<int32_t> h_exps(experts);
+    for (int e = 0; e < experts; ++e) h_exps[e] = e;
+    DeviceArray<int32_t> d_exps(h_exps);
+    const auto values = [&](const DeviceArray<uint8_t>& w, int rows, int cols) {
+        DeviceArray<uint16_t> d(static_cast<std::size_t>(experts) * rows * cols);
+        kmoe::dequant_experts(w.get(), nullptr, nullptr, d_exps.get(), experts, rows, cols, weights::ExpertFormat::mxfp4, d.get(), ctx.stream.get(),
+                              weights::ExpertLayout::row_major);
+        ctx.sync();
+        const auto bits = d.download();
+        std::vector<float> out(bits.size());
+        for (std::size_t i = 0; i < bits.size(); ++i) out[i] = bf16_to_f32(bits[i]);
+        return out;
+    };
+    const auto w_up = values(d_up, inter, hidden), w_down = values(d_down, hidden, inter);
+    weights::Expert ex{};
+    ex.w13 = d_up.get();
+    ex.w13_format = ex.w2_format = weights::ExpertFormat::mxfp4;
+    ex.w13_layout = ex.w2_layout = weights::ExpertLayout::row_major;
+    ex.w2 = d_down.get();
+    ex.gate_up = weights::GateUpLayout::nongated;
+    weights::Expert ex_col = ex;
+    ex_col.w2 = d_col.get();
+    ex_col.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
+    kmoe::Shape shape{};
+    shape.hidden = hidden, shape.inter = inter, shape.experts = experts, shape.top_k = top_k;
+    shape.act = kmoe::MoeAct::squared_relu_tanh;
+    shape.act_clamp = 0.0f;  // plain squares, to compare with
+    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    // As nn::MoE asks: it passes the "up" layout only for "up".
+    SEPPIA_TEST_CHECK(nn::pick_moe_prefill_gemm(ex.w13_format, ex.gate_up, true, 200, pol, shape, false) == nn::PrefillGemmKind::kq_sm70);
+    SEPPIA_TEST_CHECK(nn::pick_moe_prefill_gemm(ex.w2_format, weights::GateUpLayout::interleaved, false, 200, pol, shape, false) == nn::PrefillGemmKind::kq_sm70);
+    for (const int tokens : {1, 17, 40, 200}) {
+        const int slots = tokens * top_k;
+        const auto h_x = gen.vec_bf16(static_cast<std::size_t>(tokens) * hidden, 0.5f), h_a = gen.vec_bf16(static_cast<std::size_t>(slots) * inter, 0.5f);
+        const auto bits = [](const std::vector<float>& v) {
+            std::vector<uint16_t> b(v.size());
+            for (std::size_t i = 0; i < v.size(); ++i) b[i] = f32_to_bf16(v[i]);
+            return b;
+        };
+        std::vector<int32_t> h_idx(slots);
+        for (int s = 0; s < slots; ++s) h_idx[s] = tokens == 200 ? (s % 7 == 0 ? 1 + s % 5 : 0) : (s * 5 + 1) % experts;  // 200: tiles of all sizes
+        DeviceArray<uint16_t> d_x(bits(h_x)), d_a(bits(h_a)), d_x16(h_x.size()), d_a16(h_a.size()), d_act(h_a.size());
+        DeviceArray<float> d_xs(tokens), d_as(slots);
+        DeviceArray<int32_t> d_idx(h_idx);
+        DeviceArray<uint8_t> d_rws(kmoe::route_scratch_bytes(tokens, shape));
+        const kmoe::RouteWork rw = kmoe::bind_route_work({d_rws.get(), d_rws.bytes(), nullptr, 0}, tokens, shape);
+        kmoe::route(d_idx.get(), tokens, rw, ctx.stream.get());
+        kmoe::quantize_f16(d_x.get(), tokens, hidden, d_x16.get(), d_xs.get(), ctx.stream.get());
+        kmoe::quantize_f16(d_a.get(), slots, inter, d_a16.get(), d_as.get(), ctx.stream.get());
+        {  // by tiles: the same bits, and only the rows of the tiles
+            kmoe::RouteWork some = rw;
+            DeviceArray<uint16_t> d_t16(h_a.size());
+            DeviceArray<float> d_ts(slots);
+            DeviceArray<int32_t> d_n(std::vector<int32_t>{2});
+            for (const bool all : {true, false}) {
+                some.tiles_n = all ? rw.tiles_n : d_n.get();
+                d_t16.poison(0xA5, ctx.stream.get()), d_ts.poison(0xA5, ctx.stream.get());
+                kmoe::quantize_f16_tiles(d_a.get(), tokens, some, d_t16.get(), d_ts.get(), ctx.stream.get());
+                ctx.sync();
+                const auto full = d_a16.download(), part = d_t16.download();
+                const auto full_s = d_as.download(), part_s = d_ts.download();
+                int32_t n_tiles = 0;
+                CUDA_CHECK(cudaMemcpy(&n_tiles, rw.tiles_n, sizeof(n_tiles), cudaMemcpyDeviceToHost));
+                std::vector<kmoe::TileDesc> tiles(static_cast<std::size_t>(n_tiles));
+                CUDA_CHECK(cudaMemcpy(tiles.data(), rw.tiles, tiles.size() * sizeof(tiles[0]), cudaMemcpyDeviceToHost));
+                std::vector<char> in(static_cast<std::size_t>(slots), all ? 1 : 0);
+                for (int t = 0; t < std::min(2, n_tiles) && !all; ++t) std::fill_n(in.begin() + tiles[t].pair_begin, tiles[t].pairs, 1);
+                for (int r = 0; r < slots; ++r) {
+                    const std::size_t at = static_cast<std::size_t>(r) * inter;
+                    SEPPIA_TEST_CHECK(in[r] != 0 ? part_s[r] == full_s[r] && std::equal(&part[at], &part[at] + inter, &full[at])
+                                                 : std::all_of(&part[at], &part[at] + inter, [](uint16_t v) { return v == 0xA5A5; }));
+                }
+            }
+        }
+        d_act.poison(0xA5, ctx.stream.get());
+        kmoe::wgemm_gate_up_kq_sm70(ex, d_x16.get(), d_xs.get(), tokens, rw, d_act.get(), pol, ctx.stream.get());
+        ctx.sync();
+        std::vector<int32_t> pair_token(slots), pair_dst(slots);
+        CUDA_CHECK(cudaMemcpy(pair_token.data(), rw.pair_token, slots * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(pair_dst.data(), rw.pair_dst, slots * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        const auto act = d_act.download();
+        double worst_up = 0.0, worst_down = 0.0;
+        for (int s = 0; s < slots; ++s) {
+            const int slot = pair_dst[s];
+            SEPPIA_TEST_CHECK(slot / top_k == pair_token[s]);
+            const float* const w = w_up.data() + static_cast<std::size_t>(h_idx[slot]) * inter * hidden;
+            for (int i = 0; i < inter; i += 3) {
+                double sum = 0.0, size = 0.0;
+                for (int k = 0; k < hidden; ++k) {
+                    const double v = static_cast<double>(w[static_cast<std::size_t>(i) * hidden + k]) * h_x[static_cast<std::size_t>(pair_token[s]) * hidden + k];
+                    sum += v, size += std::abs(v);
+                }
+                const double want = sum > 0.0 ? sum * sum : 0.0, got = bf16_to_f32(act[static_cast<std::size_t>(s) * inter + i]);
+                worst_up = std::max(worst_up, std::abs(got - want) / (std::abs(sum) * size + 1e-30));
+            }
+        }
+        for (const auto* const e : {&ex, &ex_col}) {
+            DeviceArray<uint16_t> d_out(static_cast<std::size_t>(slots) * hidden);
+            d_out.poison(0xA5, ctx.stream.get());
+            kmoe::wgemm_down_kq_sm70(*e, d_a16.get(), d_as.get(), tokens, rw, d_out.get(), pol, ctx.stream.get());
+            ctx.sync();
+            const auto out = d_out.download();
+            for (int s = 0; s < slots; ++s) {
+                const int slot = pair_dst[s];
+                const float* const w = w_down.data() + static_cast<std::size_t>(h_idx[slot]) * inter * hidden;
+                for (int i = 0; i < hidden; i += 3) {
+                    double sum = 0.0, size = 0.0;
+                    for (int k = 0; k < inter; ++k) {
+                        const double v = static_cast<double>(w[static_cast<std::size_t>(i) * inter + k]) * h_a[static_cast<std::size_t>(s) * inter + k];
+                        sum += v, size += std::abs(v);
+                    }
+                    worst_down = std::max(worst_down, std::abs(bf16_to_f32(out[static_cast<std::size_t>(slot) * hidden + i]) - sum) / (std::abs(sum) / 256 + size * 1e-6));
+                }
+            }
+        }
+        std::printf("  nongated sm70, %3d tokens: up %.2e of the sums, down %.3f of a bf16 rounding\n", tokens, worst_up, worst_down);
+        SEPPIA_TEST_CHECK(worst_up < 0.02 && worst_down < 1.05);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     RunMode mode = RunMode::test;
-    bool fast = false;
+    bool fast = false, time_sm70 = false, only_sm70 = false;
+    int up_768 = -1;
     int ncu_m = 1024;
     int ncu_inter = 1536;
     bool ncu_nongated = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--fast") fast = true;
+        else if (arg == "--time-decode-sm70") time_sm70 = true;
+        else if (arg == "--decode-sm70") only_sm70 = true;  // short enough for the sanitizers
+        else if (arg == "--up-768") up_768 = 0;
+        else if (arg == "--time-up-768") up_768 = 300;
         else if (arg == "--bench") mode = RunMode::bench;
         else if (arg == "--bench-decode") mode = RunMode::bench_decode;
         else if (arg == "--ncu-bf16") mode = RunMode::ncu_bf16;
@@ -1971,6 +2332,32 @@ int main(int argc, char** argv) {
         else if (arg == "--nongated") ncu_nongated = true;
         else if (arg == "--M" && i + 1 < argc) ncu_m = std::atoi(argv[++i]);
         else if (arg == "--inter" && i + 1 < argc) ncu_inter = std::atoi(argv[++i]);
+    }
+    if (up_768 >= 0) {
+        return seppia::test::run("kernels_moe_mxfp4 up 768", [&] {
+            GpuContext ctx;
+            if (up_768 > 0) {
+                test_up_sm70(ctx, 768, 4096, false, up_768);
+                return test_up_sm70(ctx, 1536, 7168, false, up_768);
+            }
+            test_up_sm70(ctx, 768, 4096, false, 0);
+            test_up_sm70(ctx, 768, 256, false, 0, 32);
+            test_up_sm70(ctx, 768, 256, true, 0);
+            test_up_sm70(ctx, 768, 512, false, 0, 4, true);
+            for (const int tokens : {1, 4, 32}) test_up_sm70(ctx, 1536, 256, false, 0, tokens);
+            test_up_sm70(ctx, 1536, 7168, false, 0);
+            test_up_sm70(ctx, 1536, 256, true, 0);
+            test_up_sm70(ctx, 1536, 512, false, 0, 4, true);
+            test_up_sm70(ctx, 1536, 256, false, 0, 4, false, 16.0f);
+            test_up_sm70(ctx, 768, 256, false, 0, 4, false, 16.0f);
+            test_up_sm70(ctx, 768, 192, false, 0);  // no multiple of 128: the general kernel
+        });
+    }
+    if (time_sm70 || only_sm70) {
+        GpuContext ctx;
+        test_mxfp4_decode_sm70(ctx, time_sm70);
+        if (only_sm70) test_wgemm_nongated_sm70(ctx);
+        return 0;
     }
     if (mode == RunMode::bench_decode) {
         GpuContext ctx;
@@ -2019,6 +2406,11 @@ int main(int argc, char** argv) {
         }
         test_nn_moe_prefill_dispatch(ctx);
         test_nn_moe_decode_chunked(ctx);
+        test_up_sm70(ctx, 768, 512, false, 0);
+        test_up_sm70(ctx, 768, 256, true, 0);
+        test_up_sm70(ctx, 1536, 256, false, 0);
+        test_mxfp4_decode_sm70(ctx, false);
+        test_wgemm_nongated_sm70(ctx);
         test_mxfp4_col_g32_repack_and_dequant(ctx);
         test_mxfp4_down_sparse_col_bitexact(ctx);
         test_wgemm_mxfp4_col_g32_prefill(ctx);

@@ -1,4 +1,5 @@
 #pragma once
+#include "kernels/common/sm70.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -147,9 +148,13 @@ __device__ __forceinline__ uint32_t f32x4_to_i8x4(float a, float b, float c, flo
 // Sign-magnitude INT8 bytes masked into BF16 subnormals (|q|*2^-133); FMA by 2^127 (+ -0.0) yields exact q*2^-6.
 __device__ __forceinline__ uint32_t i8_sm_lo_to_bf16x2(uint32_t word) {
     uint32_t r;
+#if SEPPIA_SM70_SHIMS
+    r = sm70::fma_bf16x2(word & 0x807F807Fu, 0x7F007F00u, 0x80008000u);
+#else
     asm("fma.rn.bf16x2 %0, %1, %2, %3;"
         : "=r"(r)
         : "r"(word & 0x807F807Fu), "r"(0x7F007F00u), "r"(0x80008000u));
+#endif
     return r;
 }
 

@@ -9,6 +9,7 @@
 
 #include "core/convert.h"
 #include "kernels/common/arch.cuh"
+#include "kernels/common/sm70.cuh"
 
 namespace seppia::kernels::fp8x {
 
@@ -49,6 +50,12 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2_sw(uint32_t u) {
     // Bit-places E4M3 into BF16 (2^-120 scaled, subnormals preserved), scales by 2^120 (+ -0.0),
     // and maps 0x7F/0xFF (|r| = 0x43F0 > 0x43E0 as FP16x2) to BF16 qNaN (0x7FFF/0xFFFF).
     uint32_t r;
+#if SEPPIA_SM70_SHIMS
+    const uint32_t w = __byte_perm(u, 0u, 0x1404u);
+    r = sm70::fma_bf16x2(((w & 0x7F007F00u) >> 4) | (w & 0x80008000u), 0x7B807B80u, 0x80008000u);
+    if ((r & 0x7FFFu) > 0x43E0u) r |= 0x7FFFu;
+    if ((r & 0x7FFF0000u) > 0x43E00000u) r |= 0x7FFF0000u;
+#else
     asm("{\n\t"
         ".reg .b32 w, c0, c1;\n\t"
         "prmt.b32 w, %1, 0, 0x1404;\n\t"
@@ -67,6 +74,7 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2_sw(uint32_t u) {
         "}"
         : "=&r"(r)
         : "r"(u));
+#endif
     return r;
 }
 

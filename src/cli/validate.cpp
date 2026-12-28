@@ -9,6 +9,8 @@
 #include "models/common/registry.h"
 #include "text/chat.h"
 
+#include <numeric>
+#include <cstdlib>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -539,11 +541,30 @@ int run_compare_logits(const Options& opt, const std::filesystem::path& ref_path
         const StageMetrics pre = compare_full_logits(ref_stages[0], pre_logits);
         tot_m1.add(pre);
         case_tot.add(pre);
+        const auto print_stage = [&](std::size_t s, const StageMetrics& m, const std::vector<float>& mine) {
+            if (std::getenv("SEPPIA_STAGES") == nullptr) return;
+            std::printf("  %s %zu KL %.4f", name.c_str(), s, m.kl);
+            for (const std::vector<float>* v : {static_cast<const std::vector<float>*>(&ref_stages[s]), &mine}) {
+                double top = -1e30, sum = 0.0;
+                for (const float x : *v) top = std::max(top, static_cast<double>(x));
+                for (const float x : *v) sum += std::exp(static_cast<double>(x) - top);
+                std::vector<int> ix(v->size());
+                std::iota(ix.begin(), ix.end(), 0);
+                std::partial_sort(ix.begin(), ix.begin() + 3, ix.end(), [&](int a, int b) {
+                    return (*v)[static_cast<std::size_t>(a)] > (*v)[static_cast<std::size_t>(b)];
+                });
+                std::printf("  |");
+                for (int k = 0; k < 3; ++k) std::printf(" %d:%.3f", ix[static_cast<std::size_t>(k)], std::exp((*v)[static_cast<std::size_t>(ix[static_cast<std::size_t>(k)])] - top) / sum);
+            }
+            std::printf("\n");
+        };
+        print_stage(0, pre, pre_logits);
 
         for (std::size_t s = 0; s < dec_toks.size(); ++s) {
             const std::vector<float> dec_logits =
                 session.decode_logits(dec_toks[s], static_cast<int>(ids.size() + s));
             const StageMetrics m = compare_full_logits(ref_stages[1u + s], dec_logits);
+            print_stage(1u + s, m, dec_logits);
             tot_m1.add(m);
             case_tot.add(m);
         }

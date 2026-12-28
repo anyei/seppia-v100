@@ -1,5 +1,6 @@
 #include "models/nemochonk/load.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"
@@ -16,6 +17,8 @@
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/qcache.h"
 #include "models/common/spill/host.h"
+#include "models/common/spill/kept_planes.h"
+#include "models/common/spill/node_rows.h"
 #include "models/common/stage.h"
 #include "models/common/moe_lora.h"
 #include "models/common/weight_layout.h"
@@ -29,7 +32,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -56,6 +62,34 @@ uint64_t hash_mix(uint64_t h, uint64_t v) noexcept {
     h *= k_fnv_prime;
     return h;
 }
+
+// Kept expert planes, registered with the card and counted as pinned memory of this process.
+class PinnedPlanes {
+  public:
+    explicit PinnedPlanes(std::shared_ptr<KeptPlanes> kept) : kept_(std::move(kept)) {
+        CUDA_CHECK(cudaGetDevice(&device_));
+        try {
+            grant_ = cuda::memory_ledger().reserve(std::array{admission::Amount{{admission::ResourceKind::pin}, kept_->bytes()}});
+            grant_.back([&] { CUDA_CHECK(cudaHostRegister(kept_->base(), kept_->bytes(), cudaHostRegisterPortable | cudaHostRegisterMapped)); });
+        } catch (const std::exception& e) {
+            throw std::runtime_error("nemochonk::load: the card cannot use the experts kept by SEPPIA_KEEP_EXPERTS (" +
+                                     std::to_string(kept_->bytes() >> 30) + " GiB): " + e.what());
+        }
+    }
+    ~PinnedPlanes() noexcept {
+        grant_.teardown([this] {
+            cuda::DeviceGuard guard(device_);
+            CUDA_CHECK(cudaHostUnregister(kept_->base()));
+        });
+    }
+    PinnedPlanes(const PinnedPlanes&) = delete;
+    PinnedPlanes& operator=(const PinnedPlanes&) = delete;
+
+  private:
+    std::shared_ptr<KeptPlanes> kept_;
+    int device_ = 0;
+    admission::Ledger::Grant grant_;
+};
 
 std::size_t dense_data_bytes(const weights::Dense& w) noexcept {
     if (w.rows <= 0 || w.cols <= 0) return 0;
@@ -1529,11 +1563,62 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     }
 
     constexpr std::size_t k_host_ram_floor = std::size_t{2} << 30;
+    // SEPPIA_KEEP_EXPERTS: a file in a RAM file system, so that the next start need not read the disk.
+    std::shared_ptr<KeptPlanes> kept;
+    std::size_t kept_missing = 0;
+    const auto kept_t0 = std::chrono::steady_clock::now();
+    std::unordered_map<int, std::size_t> kept_index;  // block -> its up plane; the down plane is the next one
+    if (const char* p = std::getenv("SEPPIA_KEEP_EXPERTS"); p != nullptr && *p != 0) {
+        SEPPIA_CHECK(is_gguf && !planned_spilled_blocks.empty(),
+                     "nemochonk::load: SEPPIA_KEEP_EXPERTS needs a GGUF with MXFP4 experts and --spill-mode hybrid");
+        SEPPIA_CHECK(cfg.memory_plan.expert_backing != gpu::ExpertBacking::file_mmap &&
+                         total_spilled_host_bytes <= os::host_pin_limit_bytes(),
+                     "nemochonk::load: SEPPIA_KEEP_EXPERTS is set, but the memory plan reads the experts from the disk: "
+                     "too little free RAM, or the limit for pinned RAM is too low");
+        std::vector<PlaneSource> planes;
+        for (const int b : planned_spilled_blocks) {
+            kept_index.emplace(b, planes.size());
+            for (const char* part : {".ffn_up_exps.weight", ".ffn_down_exps.weight"}) {
+                const auto* ti = bundle.find("blk." + std::to_string(b) + part);
+                SEPPIA_CHECK(ti != nullptr && ti->mapped != nullptr, "nemochonk::load: expert tensor is not in a mapped file");
+                planes.push_back({ti->mapped, static_cast<std::size_t>(ti->file_offset), ti->bytes});
+            }
+        }
+        kept = KeptPlanes::open(p, planes, m.experts);
+        kept_missing = kept->empty_bytes();
+        SEPPIA_CHECK(kept->empty_bytes() == 0 || os::has_ram_headroom(kept->empty_bytes(), k_host_ram_floor),
+                     "nemochonk::load: not enough free RAM for the experts");
+        char note[160];
+        std::snprintf(note, sizeof(note), "nemochonk: kept experts: %.1f of %.1f GiB are in RAM already",
+                      static_cast<double>(kept->bytes() - kept->empty_bytes()) / static_cast<double>(std::size_t{1} << 30),
+                      static_cast<double>(kept->bytes()) / static_cast<double>(std::size_t{1} << 30));
+        log::info(note);
+    }
     const bool use_file_mmap_spill =
-        use_hybrid_spill && !planned_spilled_blocks.empty() &&
+        kept == nullptr && use_hybrid_spill && !planned_spilled_blocks.empty() &&
         (cfg.memory_plan.expert_backing == gpu::ExpertBacking::file_mmap ||
          !os::has_ram_headroom(total_spilled_host_bytes, k_host_ram_floor) ||
          total_spilled_host_bytes > os::host_pin_limit_bytes());
+
+    // Experts by columns: each CPU computes its own share of every expert, from its own RAM. A share is a run of rows of up and the
+    // same run of columns of down; both are contiguous (32 columns lie together, in groups).
+    const NodeRows node_rows = NodeRows::even(os::probe_cpu_topology());
+    const bool divide_experts = use_hybrid_spill && !use_file_mmap_spill && node_rows.parts() > 1 &&
+                                (arch.moe_latent_dim % 128) == 0 && (arch.moe_inter_size % 32) == 0;
+    constexpr std::size_t k_plane_align = std::size_t{2} << 20;
+    double misplaced_share = 0.0;
+    const auto plane_pages = [&](std::size_t plane_bytes) {
+        NodePages pages(node_rows);
+        const std::size_t one = plane_bytes / static_cast<std::size_t>(m.experts);
+        for (int e = 0; e < m.experts; ++e) {
+            pages.add_matrix(static_cast<std::size_t>(e) * one, arch.moe_inter_size, one / static_cast<std::size_t>(arch.moe_inter_size));
+        }
+        return pages;
+    };
+    const auto note_misplaced = [&](const NodePages& pages, std::byte* base) {
+        const double share = pages.misplaced(base);
+        misplaced_share = share < 0.0 ? 1.0 : std::max(misplaced_share, share);
+    };
 
     std::shared_ptr<RepackedMxfp4Owner> repacked_st_mmap;
     std::size_t repacked_w2_off = 0;
@@ -1556,7 +1641,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         desc.layer = lw.block_idx;
         desc.vram_slots = clamped_slots;
         const std::size_t mi = static_cast<std::size_t>(lw.moe_index);
-        desc.slot_weight = (mi < k_moe_miss_weights.size()) ? k_moe_miss_weights[mi] : 1.0f;
+        // Measured for Nano; the planner (probe.cpp) uses them for that number of layers only.
+        desc.slot_weight = spill_plan.layer_vram_slots.size() == k_moe_miss_weights.size() ? k_moe_miss_weights[mi] : 1.0f;
         desc.w13_stride_bytes = w1_stride;
         desc.w2_stride_bytes = w2_stride;
         desc.host_experts = exp;
@@ -1631,7 +1717,15 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 std::string pin_err;
                 const std::size_t pin_headroom =
                     layer_use_hybrid ? k_host_ram_floor : os::host_pin_headroom_bytes();
-                auto pin = cuda::try_pin(bytes, pin_headroom, &pin_err);
+                cuda::PinnedHost::FirstTouch touch;
+                if (layer_use_hybrid && divide_experts) {
+                    touch = [&, bytes](std::byte* base, std::size_t mapped) {
+                        const NodePages pages = plane_pages(bytes);
+                        pages.place(base, mapped);
+                        note_misplaced(pages, base);
+                    };
+                }
+                auto pin = cuda::try_pin(bytes, pin_headroom, &pin_err, "host_pin_pageable", touch);
                 if (layer_use_hybrid) {
                     if (pin.has_value()) {
                         dev_out = static_cast<const std::byte*>(pin->device_ptr());
@@ -1649,6 +1743,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                             "nemochonk: host pin budget reached; using unpinned host RAM for hybrid experts");
                     }
                     dev_out = nullptr;
+                    if (divide_experts) misplaced_share = 1.0;
                     return cuda::PinnedHost::unpinned(bytes);
                 }
                 void* dev = pin ? pin->device_ptr(&pin_err) : nullptr;
@@ -1734,6 +1829,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     h = hash_mix(h, static_cast<uint64_t>(use_online_gdp_q8 ? 1 : 0));
 
     for (int b = 0; b < n_blocks; ++b) {
+        log::progress("load", "done=" + std::to_string(b) + " total=" + std::to_string(n_blocks) + " label=weights");
         const BlockSpec& bs = arch.schedule.blocks[static_cast<std::size_t>(b)];
         LayerWeights& lw = w->layers[static_cast<std::size_t>(b)];
         lw.block_idx = b;
@@ -2024,23 +2120,57 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                                           reinterpret_cast<uint8_t*>(dst_w),
                                                           reinterpret_cast<uint8_t*>(dst_sc));
                     };
-                    init_spilled_expert_cache(
-                        lw, exp, w1_stride, w2_stride,
-                        layer_elastic ? m.experts : spill_plan.layer_vram_slots[moe_idx],
-                        layer_elastic ? 0 : spill_plan.layer_fetch_scratch_slots[moe_idx],
-                        [&](std::byte* h_w1, std::byte* h_w2, std::byte* h_w1_sc,
-                            std::byte* h_w2_sc) {
-                            fill_plane(*up_ti, up_nvfp4, arch.moe_inter_size, arch.moe_latent_dim,
-                                       h_w1, h_w1_sc);
-                            fill_plane(*dn_ti, dn_nvfp4, arch.moe_latent_dim, arch.moe_inter_size,
-                                       h_w2, h_w2_sc);
-                            if (repack_w2_col) {
-                                repack_mxfp4_experts_col_g32_inplace(
-                                    reinterpret_cast<uint8_t*>(h_w2), m.experts,
-                                    arch.moe_latent_dim, arch.moe_inter_size, repack_threads);
+                    if (const auto it = kept_index.find(b); it != kept_index.end()) {
+                        SEPPIA_CHECK(!layer_elastic && !up_nvfp4 && !dn_nvfp4, "nemochonk::load: kept experts must be MXFP4");
+                        using Content = KeptPlanes::Content;
+                        const std::size_t up = it->second, down = up + 1u;
+                        const Content want = repack_w2_col ? Content::columns : Content::rows;
+                        const auto read = [&](std::size_t plane, const checkpoint::TensorInfo& ti) {
+                            kept->set_content(plane, Content::empty);
+                            if (divide_experts) {
+                                kept->drop_pages(plane);  // pages of a start that was cut off stay where they are
+                                plane_pages(ti.bytes).place(kept->plane(plane), ti.bytes);
                             }
-                        },
-                        layer_elastic || up_nvfp4 || dn_nvfp4, w1_sc_stride, w2_sc_stride);
+                            bundle.read_bytes(ti.name, kept->plane(plane), ti.bytes);
+                            kept->set_content(plane, Content::rows);
+                        };
+                        if (kept->content(up) != Content::rows) read(up, *up_ti);
+                        if (kept->content(down) != want && kept->content(down) != Content::rows) read(down, *dn_ti);
+                        if (kept->content(down) != want) {
+                            kept->set_content(down, Content::empty);
+                            repack_mxfp4_experts_col_g32_inplace(reinterpret_cast<uint8_t*>(kept->plane(down)), m.experts,
+                                                                 arch.moe_latent_dim, arch.moe_inter_size, repack_threads);
+                            kept->set_content(down, want);
+                        }
+                        if (divide_experts) {
+                            note_misplaced(plane_pages(up_ti->bytes), kept->plane(up));
+                            note_misplaced(plane_pages(dn_ti->bytes), kept->plane(down));
+                        }
+                        exp.w13 = kept->plane(up);
+                        exp.w2 = kept->plane(down);
+                        push_hybrid_spill_desc(lw, exp, w1_stride, w2_stride,
+                                               std::clamp(spill_plan.layer_vram_slots[moe_idx], 1, m.experts - 1), false);
+                        w->moe_host_layers++;
+                        w->moe_host_bytes += up_ti->bytes + dn_ti->bytes;
+                    } else {
+                        init_spilled_expert_cache(
+                            lw, exp, w1_stride, w2_stride,
+                            layer_elastic ? m.experts : spill_plan.layer_vram_slots[moe_idx],
+                            layer_elastic ? 0 : spill_plan.layer_fetch_scratch_slots[moe_idx],
+                            [&](std::byte* h_w1, std::byte* h_w2, std::byte* h_w1_sc,
+                                std::byte* h_w2_sc) {
+                                fill_plane(*up_ti, up_nvfp4, arch.moe_inter_size, arch.moe_latent_dim,
+                                           h_w1, h_w1_sc);
+                                fill_plane(*dn_ti, dn_nvfp4, arch.moe_latent_dim, arch.moe_inter_size,
+                                           h_w2, h_w2_sc);
+                                if (repack_w2_col) {
+                                    repack_mxfp4_experts_col_g32_inplace(
+                                        reinterpret_cast<uint8_t*>(h_w2), m.experts,
+                                        arch.moe_latent_dim, arch.moe_inter_size, repack_threads);
+                                }
+                            },
+                            layer_elastic || up_nvfp4 || dn_nvfp4, w1_sc_stride, w2_sc_stride);
+                    }
                 }
             } else if (!ctx.resolve_exl3_stem(pfx + "experts.0.w1.weight").empty()) {
                 if (spill_experts) {
@@ -2205,12 +2335,24 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         if (mtp_source.tierable_mxfp4_bytes(n_blocks) > 0) {
             const bool mtp_w2_col =
                 (arch.moe_latent_dim % 128) == 0 && (arch.moe_inter_size % 32) == 0;
-            auto push_mtp_spill_desc = [&](std::shared_ptr<std::vector<std::byte>> h1,
-                                           std::shared_ptr<std::vector<std::byte>> h2,
+            struct FreePages {
+                void operator()(std::byte* p) const noexcept { ::operator delete(p, std::align_val_t{k_plane_align}); }
+            };
+            const auto new_plane = [&](std::size_t bytes) {
+                std::shared_ptr<std::byte> plane(static_cast<std::byte*>(::operator new(bytes, std::align_val_t{k_plane_align})), FreePages{});
+                if (divide_experts) {
+                    const NodePages pages = plane_pages(bytes);
+                    pages.place(plane.get(), bytes);
+                    note_misplaced(pages, plane.get());
+                }
+                return plane;
+            };
+            auto push_mtp_spill_desc = [&](std::shared_ptr<std::byte> h1,
+                                           std::shared_ptr<std::byte> h2,
                                            std::size_t w1_s, std::size_t w2_s) {
                 weights::Expert mexp{};
-                mexp.w13 = h1->data();
-                mexp.w2 = h2->data();
+                mexp.w13 = h1.get();
+                mexp.w2 = h2.get();
                 mexp.w13_format = weights::ExpertFormat::mxfp4;
                 mexp.w2_format = weights::ExpertFormat::mxfp4;
                 mexp.w2_layout = mtp_w2_col ? weights::ExpertLayout::mxfp4_col_g32
@@ -2250,13 +2392,13 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     md->storage == weights::Storage::mxfp4) {
                     const std::size_t w1_s = mu->bytes / static_cast<std::size_t>(m.experts);
                     const std::size_t w2_s = md->bytes / static_cast<std::size_t>(m.experts);
-                    auto h1 = std::make_shared<std::vector<std::byte>>(mu->bytes);
-                    auto h2 = std::make_shared<std::vector<std::byte>>(md->bytes);
-                    mtp_bundle->read_bytes(mu->name, h1->data(), h1->size());
-                    mtp_bundle->read_bytes(md->name, h2->data(), h2->size());
+                    auto h1 = new_plane(mu->bytes);
+                    auto h2 = new_plane(md->bytes);
+                    mtp_bundle->read_bytes(mu->name, h1.get(), mu->bytes);
+                    mtp_bundle->read_bytes(md->name, h2.get(), md->bytes);
                     if (mtp_w2_col) {
                         repack_mxfp4_experts_col_g32_inplace(
-                            reinterpret_cast<uint8_t*>(h2->data()), m.experts, arch.moe_latent_dim,
+                            reinterpret_cast<uint8_t*>(h2.get()), m.experts, arch.moe_latent_dim,
                             arch.moe_inter_size, repack_threads);
                     }
                     push_mtp_spill_desc(std::move(h1), std::move(h2), w1_s, w2_s);
@@ -2279,8 +2421,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     find_mtp_canon("mtp.blk.0.experts.0.w1.weight_scale") != nullptr) {
                     const std::size_t w1_tot = st_w1_exp_bytes * static_cast<std::size_t>(m.experts);
                     const std::size_t w2_tot = st_w2_exp_bytes * static_cast<std::size_t>(m.experts);
-                    auto h1 = std::make_shared<std::vector<std::byte>>(w1_tot);
-                    auto h2 = std::make_shared<std::vector<std::byte>>(w2_tot);
+                    auto h1 = new_plane(w1_tot);
+                    auto h2 = new_plane(w2_tot);
                     parallel_for_chunks(m.experts, repack_threads, [&](int beg, int end) {
                         std::vector<uint8_t> raw_w;
                         std::vector<uint8_t> raw_s;
@@ -2302,7 +2444,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                             mtp_bundle->read_bytes(s1_ti->name, raw_s.data(), raw_s.size());
                             repack_mxfp4_even_odd_to_split_half(
                                 raw_w.data(), raw_s.data(),
-                                h1->data() + static_cast<std::size_t>(e) * st_w1_exp_bytes,
+                                h1.get() + static_cast<std::size_t>(e) * st_w1_exp_bytes,
                                 arch.moe_inter_size, arch.moe_latent_dim);
 
                             raw_w.resize(w2_ti->bytes);
@@ -2310,7 +2452,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                             mtp_bundle->read_bytes(w2_ti->name, raw_w.data(), raw_w.size());
                             mtp_bundle->read_bytes(s2_ti->name, raw_s.data(), raw_s.size());
                             std::byte* const dst_w2 =
-                                h2->data() + static_cast<std::size_t>(e) * st_w2_exp_bytes;
+                                h2.get() + static_cast<std::size_t>(e) * st_w2_exp_bytes;
                             if (mtp_w2_col) {
                                 repack_mxfp4_even_odd_to_col_g32(
                                     raw_w.data(), raw_s.data(), reinterpret_cast<uint8_t*>(dst_w2),
@@ -2338,13 +2480,33 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         scfg.max_decode_rows = k_spill_max_decode_rows;
         scfg.is_wddm = os::k_is_windows;
         scfg.use_l2_prefetch = true;
+        scfg.prefill_banks = k_prefill_banks;
         scfg.use_vmm = cfg.kv_grow && cuda::vmm_supported();
         if (scfg.use_vmm) {
             for (SpillMoeLayerDesc& d : spill_descs) {
                 d.initial_slots = std::min(d.vram_slots, d.shape.top_k);
             }
         }
+        if (divide_experts) scfg.pool_plan = split_pool_near_card(node_rows, scfg.device_id);
+        if (misplaced_share > 0.02) {
+            char note[256];
+            std::snprintf(note, sizeof(note),
+                          "nemochonk: up to %.0f %% of a layer's experts may be in the RAM of the wrong CPU, writing will be slower. Free RAM on "
+                          "both CPUs; in a container, run with SYS_NICE; remove a kept expert file that was filled otherwise",
+                          100.0 * misplaced_share);
+            log::warn(note);
+        }
         scfg.layers = std::move(spill_descs);
+        if (kept) {
+            const auto t0 = std::chrono::steady_clock::now();
+            spill_host_owners.push_back(std::make_shared<PinnedPlanes>(kept));
+            const std::chrono::duration<double> pin_s = std::chrono::steady_clock::now() - t0;
+            char note[160];
+            std::snprintf(note, sizeof(note), "nemochonk: kept experts: read %.1f GiB; with everything else %.1f s; pinned in %.1f s",
+                          static_cast<double>(kept_missing) / static_cast<double>(std::size_t{1} << 30),
+                          std::chrono::duration<double>(t0 - kept_t0).count(), pin_s.count());
+            log::info(note);
+        }
         scfg.host_owners = std::move(spill_host_owners);
         w->spill_moe = SpillMoe::create(scfg, cfg.facts, stream);
         w->moe_cache.bind_spill(*w->spill_moe);

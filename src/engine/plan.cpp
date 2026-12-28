@@ -40,6 +40,7 @@ models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::Slo
         .target_active_slots = options.max_batch_slots ? options.max_batch_slots : 2,
         .checkpoint_slots = limits.checkpoint_slots,
         .target_checkpoint_slots = target_checkpoints,
+        .protected_checkpoint_slots = std::max(1, options.checkpoint_slots.value_or(1)),
         .max_spec_verify_rows =
             std::min(limits.max_spec_verify_rows, draft::k_batch_max_verify_rows),
         .max_neural_slots = caps.max_neural_slots,
@@ -54,13 +55,11 @@ void validate_bound_pool(const models::ModelRuntime& runtime, const draft::Draft
                          const models::PoolConfig& pool) {
     const auto bound = runtime.batch_spec();
     const auto draft = drafter ? drafter->slot_caps() : draft::SlotCaps{};
-    const int chunk = runtime.effective_prefill_chunk_tokens();
     if (bound.max_slots != pool.max_slots || bound.max_kv_pages != pool.reserved_kv_pages ||
         bound.mapped_kv_pages != pool.initial_kv_pages ||
         bound.checkpoint_slots != pool.checkpoint_slots ||
         bound.max_spec_verify_rows < pool.max_spec_verify_rows ||
-        draft.max_neural_slots < pool.neural_slots || draft.max_suffix_slots < pool.suffix_slots ||
-        (chunk && chunk < pool.prefill_chunk_tokens)) {
+        draft.max_neural_slots < pool.neural_slots || draft.max_suffix_slots < pool.suffix_slots) {
         throw std::logic_error("bound capacity differs from selected pool");
     }
 }
@@ -84,6 +83,11 @@ void bind_pool(models::ModelRuntime& runtime, draft::Drafter* drafter, const mod
     runtime.init_batch_pool(pool);
     if (drafter) drafter->init_slots(pool.neural_slots, pool.suffix_slots, runtime.stream());
     validate_bound_pool(runtime, drafter, pool);
+    // Only here: later the runtime may have found out that the card has room for smaller pieces only. The loop takes the smaller of the two.
+    const int chunk = runtime.effective_prefill_chunk_tokens();
+    if (chunk && chunk < pool.prefill_chunk_tokens) {
+        throw std::logic_error("the runtime reads smaller pieces than the selected pool");
+    }
 }
 
 void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,

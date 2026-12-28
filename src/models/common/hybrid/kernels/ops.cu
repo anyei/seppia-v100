@@ -500,6 +500,62 @@ hc_post_combine_scalar_kernel(__nv_bfloat16* __restrict__ hc_state,
     seppia::kernels::pdl_trigger();
 }
 
+// For more columns than hc_post_combine_vec8_kernel has threads for (8 per thread): h += block + shared expert, then the normed row as
+// bf16 and, if asked for, as 8-bit activations. A block per token and stream.
+constexpr int k_wide_threads = 1024;
+
+template <bool HasShared, bool BlockIsF32>
+__global__ void __launch_bounds__(k_wide_threads)
+wide_post_combine_kernel(Bf16x8* __restrict__ h, const float4* __restrict__ block_f32, const Bf16x8* __restrict__ block_bf16,
+                         const Bf16x8* __restrict__ shared_out, const __nv_bfloat16* __restrict__ shared_gate_logit,
+                         const float* __restrict__ inject_w, const float4* __restrict__ next_norm_w, Bf16x8* __restrict__ norm_out,
+                         int hidden, int hc_count, float eps,
+                         int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds, const float4* __restrict__ cvec_dir) {
+    __shared__ float warp_ss[k_wide_threads / 32];
+    const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warps = static_cast<int>(blockDim.x) >> 5;
+    const int t = static_cast<int>(blockIdx.x) / hc_count, c = static_cast<int>(blockIdx.x) - t * hc_count;
+    const std::size_t at = static_cast<std::size_t>(blockIdx.x) * blockDim.x + tid, from = static_cast<std::size_t>(t) * blockDim.x + tid;
+    const float inj = inject_w != nullptr ? inject_w[blockIdx.x] : 1.0f;
+    float4 b0, b1;
+    if constexpr (BlockIsF32) {
+        b0 = __ldg(block_f32 + from * 2);
+        b1 = __ldg(block_f32 + from * 2 + 1);
+    } else {
+        const Bf16x8 b = u4_to_bf16x8(__ldg(reinterpret_cast<const uint4*>(block_bf16 + from)));
+        b0 = {__low2float(b.p0), __high2float(b.p0), __low2float(b.p1), __high2float(b.p1)};
+        b1 = {__low2float(b.p2), __high2float(b.p2), __low2float(b.p3), __high2float(b.p3)};
+    }
+    Bf16x8 sh{};
+    float sh_g = 0.0f;
+    if constexpr (HasShared) {
+        sh = u4_to_bf16x8(__ldg(reinterpret_cast<const uint4*>(shared_out + from)));
+        sh_g = sigmoid_f32(__bfloat162float(shared_gate_logit[t]));
+    }
+    const Bf16x8 old = u4_to_bf16x8(*reinterpret_cast<const uint4*>(h + at));
+    float ss = 0.0f;
+    const Bf16x8 v = cvec_dir != nullptr ? combine_vec8<HasShared, true, true>(old, b0, b1, sh, sh_g, inj, cvec_dir, tid, ss)
+                                         : combine_vec8<HasShared, true, false>(old, b0, b1, sh, sh_g, inj, cvec_dir, tid, ss);
+    *reinterpret_cast<uint4*>(h + at) = bf16x8_to_u4(v);
+    if (next_norm_w == nullptr) return;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, o);
+    if (lane == 0) warp_ss[tid >> 5] = ss;
+    __syncthreads();
+    ss = lane < warps ? warp_ss[lane] : 0.0f;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, o);
+    const float inv = rsqrtf(ss / static_cast<float>(hidden) + eps);
+    const float4* const w = next_norm_w + (static_cast<std::size_t>(c) * blockDim.x + tid) * 2;
+    const float4 w0 = __ldg(w), w1 = __ldg(w + 1);
+    Bf16x8 n{};
+    n.p0 = __floats2bfloat162_rn(__low2float(v.p0) * inv * w0.x, __high2float(v.p0) * inv * w0.y);
+    n.p1 = __floats2bfloat162_rn(__low2float(v.p1) * inv * w0.z, __high2float(v.p1) * inv * w0.w);
+    n.p2 = __floats2bfloat162_rn(__low2float(v.p2) * inv * w1.x, __high2float(v.p2) * inv * w1.y);
+    n.p3 = __floats2bfloat162_rn(__low2float(v.p3) * inv * w1.z, __high2float(v.p3) * inv * w1.w);
+    *reinterpret_cast<uint4*>(norm_out + at) = bf16x8_to_u4(n);
+    if (q8_qs != nullptr) emit_q8_1_lane4(n, q8_qs + (at >> 2) * 8, q8_ds + (at >> 2), tid & 3);
+}
+
 template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots, bool HasCvec,
           bool EvictHcState, int StreamsPerCta>
 void launch_hc_post_combine_vec8(__nv_bfloat16* hc_state, const float* block_f32,
@@ -573,6 +629,20 @@ bool launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
             hc_norm_out, tokens, hidden, hc_count, eps, use_pdl, emit_q8, q8_qs, q8_ds, cvec_dir,
             slot_idx, top_k, experts, stream);
         return emit_q8;
+    }
+    if constexpr (!FromSlots) {
+        if (aligned && hidden > 0 && hidden <= 8 * k_wide_threads && (hidden & 255) == 0 && !pdl_device_enabled()) {
+            const bool emit_q8 = WithNorm && q8_qs != nullptr && q8_ds != nullptr;
+            wide_post_combine_kernel<HasShared, BlockIsF32><<<grid, hidden / 8, 0, stream>>>(
+                reinterpret_cast<Bf16x8*>(hc_state), reinterpret_cast<const float4*>(block_f32),
+                reinterpret_cast<const Bf16x8*>(block_bf16), reinterpret_cast<const Bf16x8*>(shared_out), shared_gate_logit, inject_w,
+                WithNorm ? reinterpret_cast<const float4*>(next_norm_w) : nullptr, reinterpret_cast<Bf16x8*>(hc_norm_out), hidden,
+                hc_count, eps,
+                emit_q8 ? q8_qs : nullptr, emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr,
+                reinterpret_cast<const float4*>(cvec_dir));
+            CUDA_CHECK(cudaGetLastError());
+            return emit_q8;
+        }
     }
     CUDA_CHECK(seppia::kernels::pdl_launch(
         hc_post_combine_scalar_kernel<HasShared, BlockIsF32, WithNorm, FromSlots, HasCvec>,

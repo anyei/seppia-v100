@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/log.h"
 #include "seppia/engine.h"
 #include "serve/telemetry.h"
 
@@ -92,7 +93,8 @@ class HudTracker {
 
 class LoadProgressHud {
   public:
-    explicit LoadProgressHud(bool enabled, std::string default_label = {});
+    // `also` gets every report too: there is one listener for them all.
+    explicit LoadProgressHud(bool enabled, std::string default_label = {}, log::Sink also = {});
     ~LoadProgressHud();
 
     LoadProgressHud(const LoadProgressHud&) = delete;

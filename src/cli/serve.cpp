@@ -15,6 +15,7 @@
 #include "serve/auth.h"
 #include "serve/http.h"
 #include "serve/i18n.h"
+#include "serve/loading.h"
 #include "serve/router.h"
 #include "serve/telemetry.h"
 #include "text/chat.h"
@@ -47,6 +48,8 @@ constexpr auto k_log_levels = std::to_array<std::pair<std::string_view, log::Lev
     {"error", log::Level::error},
     {"off", log::Level::off},
 });
+
+constexpr std::chrono::seconds k_load_log_every{30};
 
 }  // namespace
 
@@ -160,6 +163,32 @@ int serve(int argc, char** argv) {
             router_opts.ram_park_budget_bytes = parse_model_cache_bytes(f.model_cache);
         }
 
+        // Until the real server takes over: the port says that the model is loading, and the log how far it is.
+        const std::string first_id = !multi_model_cli
+                                         ? (!f.model_id.empty() ? f.model_id : os::path_utf8(base_options.model_path.stem()))
+                                         : specs[0].id;
+        const auto load_status = std::make_shared<serve::LoadStatus>(first_id);
+        const log::Sink note_load = [load_status](std::string_view word, std::string_view fields) {
+            load_status->note(word, fields);
+        };
+        const bool show_load_hud = !multi_model_cli && show_banner && os::is_tty_stdout();
+        std::unique_ptr<serve::LoadingServer> loading_server;
+        std::unique_ptr<serve::LoadLog> load_log;
+        if (!lazy_start) {
+            if (f.port > 0) {
+                loading_server = std::make_unique<serve::LoadingServer>(load_status, api_key.empty());
+                if (!loading_server->start(f.host, f.port)) {
+                    log::error("cannot bind " + f.host + ":" + std::to_string(f.port));
+                    return 1;
+                }
+            }
+            if (!show_load_hud) {
+                log::set_sink(note_load);
+                load_log = std::make_unique<serve::LoadLog>(load_status, k_load_log_every);
+                log::info("seppia serve: loading " + first_id);
+            }
+        }
+
         auto factory = [](const serve::ModelSpec& spec) -> serve::LoadedModel {
             std::unique_ptr<Engine> eng = open_engine(spec.engine_options);
             text::ChatFormat fmt = models::load_chat_format(spec.engine_options.model_path);
@@ -174,9 +203,7 @@ int serve(int argc, char** argv) {
         if (!multi_model_cli) {
             std::unique_ptr<Engine> engine;
             {
-                const std::string load_label =
-                    !f.model_id.empty() ? f.model_id : os::path_utf8(base_options.model_path.stem());
-                LoadProgressHud loader(show_banner && os::is_tty_stdout(), load_label);
+                LoadProgressHud loader(show_load_hud, first_id, note_load);
                 engine = open_engine(base_options);
             }
             const text::ChatFormat fmt = models::load_chat_format(base_options.model_path);
@@ -248,6 +275,9 @@ int serve(int argc, char** argv) {
         srv_opts.initially_ready = true;
 
         serve::Server server(*router, srv_opts);
+        if (load_log) log::set_sink(nullptr);
+        load_log.reset();
+        loading_server.reset();
         if (!server.bind(f.host, f.port)) {
             log::error("cannot bind " + f.host + ":" + std::to_string(f.port));
             return 1;

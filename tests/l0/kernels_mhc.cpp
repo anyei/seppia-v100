@@ -3,7 +3,10 @@
 #include "core/graph.h"
 #include "kernels/norm/mhc.h"
 
+#include "core/cuda_check.h"
+
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -140,6 +143,7 @@ void test_mhc_oracles_and_mutations(GpuContext& ctx, bool fast) {
     DeviceArray<float> pre_dev(static_cast<std::size_t>(tokens) * hc);
     DeviceArray<float> post_dev(static_cast<std::size_t>(tokens) * hc);
     DeviceArray<float> comb_dev(static_cast<std::size_t>(tokens) * hc * hc);
+    DeviceArray<float> parts_dev(mhc::mix_scratch_floats(tokens, hc));
 
     const mhc::Params p{
         .hidden = hidden,
@@ -150,7 +154,7 @@ void test_mhc_oracles_and_mutations(GpuContext& ctx, bool fast) {
     };
 
     mhc::compute_mixes(x_dev.get(), tokens, fn_dev.get(), alpha_dev.get(), bias_dev.get(),
-                       pre_dev.get(), post_dev.get(), comb_dev.get(), p, ctx.stream.get());
+                       pre_dev.get(), post_dev.get(), comb_dev.get(), parts_dev.get(), p, ctx.stream.get());
     ctx.sync();
 
     const auto got_pre = pre_dev.download();
@@ -166,6 +170,53 @@ void test_mhc_oracles_and_mutations(GpuContext& ctx, bool fast) {
         max_err = std::max(max_err, std::abs(static_cast<double>(got_comb[i]) - ref_comb[i]));
     }
     SEPPIA_TEST_CHECK(max_err < 1e-4);
+
+    {
+        // The same with a matrix that bf16 cannot hold. Its rounding shows, so the f32 kernel must be nearer.
+        std::vector<float> fine(fn_f32.size());
+        for (std::size_t i = 0; i < fine.size(); ++i) fine[i] = fn_f32[i] * (1.0f + 0.003f * static_cast<float>(rng.uniform()));
+        std::vector<double> r_pre, r_post, r_comb;
+        ref_compute_mixes_f64(x_f32, tokens, hidden, hc, fine, alpha, bias, 20, 1e-20, 1e-6, r_pre, r_post, r_comb);
+        DeviceArray<float> fine_dev(fine), pre2(pre_dev.count()), post2(post_dev.count()), comb2(comb_dev.count());
+        mhc::Params pf = p;
+        pf.fn_is_f32 = true;
+        mhc::compute_mixes(x_dev.get(), tokens, fine_dev.get(), alpha_dev.get(), bias_dev.get(), pre2.get(), post2.get(),
+                           comb2.get(), parts_dev.get(), pf, ctx.stream.get());
+        ctx.sync();
+        const auto a = pre2.download(), b = post2.download(), d = comb2.download();
+        double err = 0.0, coarse = 0.0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            err = std::max({err, std::abs(a[i] - r_pre[i]), std::abs(b[i] - r_post[i])});
+            coarse = std::max({coarse, std::abs(got_pre[i] - r_pre[i]), std::abs(got_post[i] - r_post[i])});
+        }
+        for (std::size_t i = 0; i < d.size(); ++i) err = std::max(err, std::abs(d[i] - r_comb[i]));
+        std::printf("mhc f32 matrix: error %.2e, with the bf16 matrix %.2e\n", err, coarse);
+        SEPPIA_TEST_CHECK(err < 1e-5 && coarse > 4.0 * err);
+    }
+
+    {   // Alone or among many tokens: the same bits.
+        const int many = 50;
+        std::vector<uint16_t> xs;
+        for (int t = 0; t < many; ++t) xs.insert(xs.end(), x_bf.begin() + (t % tokens) * flat, x_bf.begin() + (t % tokens + 1) * flat);
+        DeviceArray<uint16_t> xs_dev(xs);
+        DeviceArray<float> pre_m(many * hc), post_m(many * hc), comb_m(many * hc * hc), parts_m(mhc::mix_scratch_floats(many, hc));
+        mhc::compute_mixes(xs_dev.get(), many, fn_dev.get(), alpha_dev.get(), bias_dev.get(), pre_m.get(), post_m.get(), comb_m.get(),
+                           parts_m.get(), p, ctx.stream.get());
+        ctx.sync();
+        const auto a = pre_m.download(), b = post_m.download(), d = comb_m.download();
+        DeviceArray<float> pre_1(hc), post_1(hc), comb_1(hc * hc);
+        for (int t = 0; t < tokens; ++t) {
+            mhc::compute_mixes(x_dev.get() + static_cast<std::size_t>(t) * flat, 1, fn_dev.get(), alpha_dev.get(), bias_dev.get(),
+                               pre_1.get(), post_1.get(), comb_1.get(), parts_dev.get(), p, ctx.stream.get());
+            ctx.sync();
+            const auto a1 = pre_1.download(), b1 = post_1.download(), d1 = comb_1.download();
+            for (int copy = t; copy < many; copy += tokens) {
+                SEPPIA_TEST_CHECK(std::equal(a1.begin(), a1.end(), a.begin() + copy * hc));
+                SEPPIA_TEST_CHECK(std::equal(b1.begin(), b1.end(), b.begin() + copy * hc));
+                SEPPIA_TEST_CHECK(std::equal(d1.begin(), d1.end(), d.begin() + copy * hc * hc));
+            }
+        }
+    }
 
     for (int t = 0; t < tokens; ++t) {
         for (int r = 0; r < hc; ++r) {
@@ -258,7 +309,7 @@ void test_mhc_oracles_and_mutations(GpuContext& ctx, bool fast) {
     SEPPIA_TEST_CHECK(diff_shift > 1.0);
 
     mhc::compute_mixes(x_dev.get(), 0, fn_dev.get(), alpha_dev.get(), bias_dev.get(),
-                       pre_dev.get(), post_dev.get(), comb_dev.get(), p, ctx.stream.get());
+                       pre_dev.get(), post_dev.get(), comb_dev.get(), parts_dev.get(), p, ctx.stream.get());
     mhc::pre_collapse(x_dev.get(), pre_dev.get(), 0, hidden, hc, pre_col_dev.get(), ctx.stream.get());
     mhc::post_expand(sub_dev.get(), x_dev.get(), post_dev.get(), comb_dev.get(), 0, hidden, hc,
                      post_out_dev.get(), ctx.stream.get());
@@ -271,7 +322,7 @@ void test_mhc_oracles_and_mutations(GpuContext& ctx, bool fast) {
     cuda::Graph g;
     g.capture(ctx.stream.get(), [&]() {
         mhc::compute_mixes(x_dev.get(), tokens, fn_dev.get(), alpha_dev.get(), bias_dev.get(),
-                           pre_g.get(), post_g.get(), comb_g.get(), p, ctx.stream.get());
+                           pre_g.get(), post_g.get(), comb_g.get(), parts_dev.get(), p, ctx.stream.get());
     });
     g.instantiate(ctx.stream.get());
     g.launch(ctx.stream.get());
@@ -281,15 +332,44 @@ void test_mhc_oracles_and_mutations(GpuContext& ctx, bool fast) {
     SEPPIA_TEST_CHECK(comb_g.download() == got_comb);
 }
 
+void time_mixes(GpuContext& ctx) {
+    const int hidden = 5120, hc = 4, most = 256;
+    DeviceArray<uint16_t> x(static_cast<std::size_t>(most) * hc * hidden);
+    DeviceArray<float> fn(static_cast<std::size_t>(24) * hc * hidden), pre(most * hc), post(most * hc), comb(most * hc * hc);
+    DeviceArray<float> parts(mhc::mix_scratch_floats(most, hc));
+    CUDA_CHECK(cudaMemsetAsync(x.get(), 0x3c, x.count() * 2, ctx.stream.get()));
+    CUDA_CHECK(cudaMemsetAsync(fn.get(), 0x3c, fn.count() * 4, ctx.stream.get()));
+    mhc::Params p{};
+    p.fn_is_f32 = true;
+    for (const int n : {1, 2, 4, 8, 32, 256}) {
+        double t0 = 0.0;
+        for (int i = 0; i < 220; ++i) {
+            if (i == 20) {
+                ctx.sync();
+                t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            }
+            mhc::compute_mixes(x.get(), n, fn.get(), nullptr, nullptr, pre.get(), post.get(), comb.get(), parts.get(), p, ctx.stream.get());
+        }
+        ctx.sync();
+        const double t1 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::printf("  %3d tokens: %.1f us\n", n, (t1 - t0) / 200 * 1e6);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool fast = false;
+    bool fast = false, is_timed = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;
+        if (std::string_view(argv[i]) == "--time") is_timed = true;
     }
     if (skip_without_gpu()) return 0;
     GpuContext ctx;
+    if (is_timed) {
+        time_mixes(ctx);
+        return 0;
+    }
     VramScope vram;
     test_mhc_oracles_and_mutations(ctx, fast);
     vram.check_clean("kernels_mhc");

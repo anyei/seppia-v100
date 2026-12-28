@@ -38,18 +38,6 @@
 
 namespace seppia::models::deepseek {
 namespace {
-std::size_t dspark_scratch_bytes(const DSparkWeights& w) noexcept {
-    const std::size_t h = static_cast<std::size_t>(w.hidden);
-    const std::size_t blk = static_cast<std::size_t>(k_dspark_block_size);
-    const std::size_t base =
-        blk * h * 32u * sizeof(__nv_bfloat16) +
-        blk * static_cast<std::size_t>(w.q_heads) * static_cast<std::size_t>(w.head_dim) * 8u +
-        static_cast<std::size_t>(k_dspark_block_size) * static_cast<std::size_t>(w.experts) *
-            sizeof(float) +
-        kernels::blas::k_default_workspace_bytes;
-    return std::max<std::size_t>(base, std::size_t{32} << 20);
-}
-
 uint64_t fnv1a_bytes(const void* data, std::size_t n, uint64_t seed = 14695981039346656037ULL) noexcept {
     const auto* p = static_cast<const uint8_t*>(data);
     uint64_t h = seed;
@@ -233,8 +221,7 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
     out->markov_w1 = upload_dense_bf16(bundle, "mtp.markov_w1.weight", out->gpu_bufs, stream);
     out->markov_w2 = upload_dense_bf16(bundle, "mtp.markov_w2.weight", out->gpu_bufs, stream);
     if (out->markov_w1.cols > 0) out->markov_rank = out->markov_w1.cols;
-    const auto conf_dense = upload_dense_bf16(bundle, "mtp.conf_proj.weight", out->gpu_bufs, stream);
-    out->conf_proj = static_cast<const __nv_bfloat16*>(conf_dense.data);
+    out->conf_proj = upload_f32_tensor(bundle, "mtp.conf_proj.weight", out->gpu_bufs, stream);
 
     out->layers.resize(static_cast<std::size_t>(out->num_layers));
     for (int l = 0; l < out->num_layers; ++l) {
@@ -319,63 +306,64 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
 
 DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
                                const draft::SharedWeights& shared, const draft::Settings& settings,
-                               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream)
+                               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream, DSparkPool pool)
     : weights_(std::move(weights)),
       shared_(shared),
       settings_(settings),
       facts_(facts),
       paths_(paths),
+      pool_(std::move(pool)),
       max_draft_tokens_(std::clamp(settings.max_tokens > 0 ? settings.max_tokens : k_dspark_max_draft,
                                    1, k_dspark_max_draft)),
-      main_stream_(stream),
-      scratch_(dspark_scratch_bytes(*weights_)) {
+      main_stream_(stream) {
     SEPPIA_CHECK(weights_ != nullptr, "deepseek::DeepSeekDSpark: null weights");
+    SEPPIA_CHECK(shared_.embed.data != nullptr && shared_.unembed.data != nullptr,
+                 "deepseek::DeepSeekDSpark: needs the target's embedding and output head");
+    for (const LayerWeights& lw : weights_->layers) {
+        SEPPIA_CHECK(lw.spill_index < 0 || (pool_.spill != nullptr && pool_.begin && pool_.end),
+                     "deepseek::DeepSeekDSpark: experts in the CPU pool, but no pool");
+    }
+    constexpr uint64_t k_ring_format = 16;  // f16 rows; part of the fingerprint, saved rings depend on it
     fingerprint_ = weights_->weights_hash ^
-                   (static_cast<uint64_t>(settings_.max_active_experts) * 0x9E3779B97F4A7C15ULL);
-
-    side_stream_ = cuda::OwnedStream::create();
-    fork_ev_ = cuda::Event::create();
-    join_ev_ = cuda::Event::create();
-    commit_done_ev_ = cuda::Event::create();
+                   ((static_cast<uint64_t>(settings_.max_active_experts) + (k_ring_format << 32)) * 0x9E3779B97F4A7C15ULL);
 
     const std::size_t ring_bytes =
         static_cast<std::size_t>(ring_slots_) *
-        kernels::attn::mla::window_row_bytes(kernels::attn::mla::LatentKvFormat::fp8_fp4);
+        kernels::attn::mla::window_row_bytes(kernels::attn::mla::LatentKvFormat::fp16);
     window_rings_.resize(static_cast<std::size_t>(weights_->num_layers));
     for (auto& r : window_rings_) {
         r = cuda::DeviceBuffer(ring_bytes);
         if (stream != nullptr) CUDA_CHECK(cudaMemsetAsync(r.data(), 0, ring_bytes, stream));
     }
 
-    const std::size_t tap_row_bytes =
-        static_cast<std::size_t>(weights_->hidden) * 3u * sizeof(__nv_bfloat16);
-    tap_ring_dev_ = cuda::DeviceBuffer(static_cast<std::size_t>(k_dspark_tap_ring_rows) * tap_row_bytes);
-    tap_committed_dev_ = cuda::DeviceBuffer(tap_row_bytes);
-
-    hcout_pre_norm_dev_ = cuda::DeviceBuffer(static_cast<std::size_t>(k_dspark_max_draft) *
-                                             weights_->hidden * sizeof(__nv_bfloat16));
-    hcout_post_norm_dev_ = cuda::DeviceBuffer(static_cast<std::size_t>(k_dspark_max_draft) *
-                                              weights_->hidden * sizeof(__nv_bfloat16));
-    logits_dev_ = cuda::DeviceBuffer(static_cast<std::size_t>(k_dspark_max_draft) *
-                                     weights_->vocab * sizeof(float));
-    prop_tokens_dev_ =
-        cuda::DeviceBuffer(static_cast<std::size_t>(k_dspark_max_draft) * sizeof(int32_t));
-    prop_conf_dev_ =
-        cuda::DeviceBuffer(static_cast<std::size_t>(k_dspark_max_draft) * sizeof(float));
-    prop_count_dev_ = cuda::DeviceBuffer(sizeof(int32_t));
-    sparse_ids_dev_ = cuda::DeviceBuffer(static_cast<std::size_t>(k_dspark_max_draft) *
-                                         k_dspark_sparse_k * sizeof(int32_t));
-    sparse_probs_dev_ = cuda::DeviceBuffer(static_cast<std::size_t>(k_dspark_max_draft) *
-                                           k_dspark_sparse_k * sizeof(float));
-    markov_feat_dev_ = cuda::DeviceBuffer(static_cast<std::size_t>(k_dspark_max_draft) *
-                                          weights_->markov_rank * sizeof(__nv_bfloat16));
-
-    init_meta_storage();
-    if (stream != nullptr) {
-        CUDA_CHECK(cudaMemsetAsync(tap_ring_dev_.data(), 0, tap_ring_dev_.bytes(), stream));
-        CUDA_CHECK(cudaMemsetAsync(tap_committed_dev_.data(), 0, tap_committed_dev_.bytes(), stream));
-        CUDA_CHECK(cudaMemsetAsync(prop_count_dev_.data(), 0, sizeof(int32_t), stream));
+    constexpr auto n = static_cast<std::size_t>(k_dspark_max_draft);
+    const auto hidden = static_cast<std::size_t>(weights_->hidden), vocab = static_cast<std::size_t>(weights_->vocab);
+    hcout_pre_norm_dev_ = cuda::DeviceBuffer(n * hidden * sizeof(__nv_bfloat16));
+    hcout_post_norm_dev_ = cuda::DeviceBuffer(n * hidden * sizeof(__nv_bfloat16));
+    logits_dev_ = cuda::DeviceBuffer(n * vocab * sizeof(float));
+    prop_tokens_dev_ = cuda::DeviceBuffer(n * sizeof(int32_t));
+    prop_conf_dev_ = cuda::DeviceBuffer(n * sizeof(float));
+    markov_feat_dev_ = cuda::DeviceBuffer(n * static_cast<std::size_t>(weights_->markov_rank) * sizeof(__nv_bfloat16));
+    {
+        auto pin = cuda::try_pin(n * (sizeof(int32_t) + sizeof(float)));
+        SEPPIA_CHECK(pin.has_value(), "deepseek::DeepSeekDSpark: no page-locked memory");
+        host_out_ = std::move(*pin);
     }
+    init_meta_storage();
+
+    std::size_t scratch = 0;
+    const auto measure = [&](auto&& emit) {
+        nn::Ctx c = nn::Ctx::measure();
+        emit(c);
+        scratch = std::max(scratch, c.total_bytes());
+    };
+    measure([&](nn::Ctx& c) { emit_history(c, nullptr, k_dspark_history_rows, 0); });
+    for (int rows = 1; rows <= max_draft_tokens_; ++rows) {
+        measure([&](nn::Ctx& c) { emit_block(c, 0, rows); });
+        measure([&](nn::Ctx& c) { emit_head(c, 0, rows, 0.0f, 0); });
+    }
+    scratch_ = cuda::Arena(scratch);
+
     if (weights_->conf_proj == nullptr) {
         std::array<float, k_dspark_max_draft> ones;
         ones.fill(1.0f);
@@ -387,7 +375,6 @@ DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
 
 DeepSeekDSpark::~DeepSeekDSpark() noexcept {
     if (main_stream_ != nullptr) cuda::drain_teardown(main_stream_);
-    if (side_stream_.get() != nullptr) cuda::drain_teardown(side_stream_.get());
 }
 
 void DeepSeekDSpark::init_meta_storage() {

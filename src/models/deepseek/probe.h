@@ -8,6 +8,8 @@
 
 namespace seppia::models::deepseek {
 
+// A DSpark drafter in a GGUF file of its own (architecture "dflash", as DFlash2 has).
+bool is_dspark_gguf(const checkpoint::Bundle& bundle);
 draft::Kind native_drafter(const checkpoint::Bundle& bundle, const ModelConfig& model);
 
 struct VisionConfig {
@@ -79,8 +81,18 @@ constexpr DecoderSuffixBounds compute_decoder_suffix_bounds(int total_tokens, in
     return b;
 }
 
+// Prompts with experts on the CPUs go through the layers in spans of this many tokens (SEPPIA_PROMPT_SPAN: 256 to 16384).
+int prompt_span_tokens() noexcept;
+// Card memory per token of a span. halves: also what is kept between the two halves of a layer.
+std::size_t prompt_span_row_bytes(const ModelConfig& cfg, int mask_stride, bool halves) noexcept;
+
 kv::Format validate_runtime_contract(kv::Format kv_fmt, const edit::Plan& edit_plan);
 
 const Family& family() noexcept;
+
+// The settings of the picture part as its own file states them; what the file does not say stays as in base.
+VisionConfig vision_config_of(const checkpoint::Bundle& bundle, VisionConfig base);
+// Throws if a tensor of the picture part is missing or has another shape.
+void check_vision_tensors(const checkpoint::Bundle& bundle, const VisionConfig& cfg, int llm_hidden);
 
 }  // namespace seppia::models::deepseek

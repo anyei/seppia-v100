@@ -4,6 +4,7 @@
 #include "core/cuda_check.h"
 #include "core/perf.h"
 #include "kernels/attn/mla.h"
+#include "kernels/blas/bf16_gemm_sm70.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/cache.h"
@@ -80,7 +81,7 @@ kernels::attn::mla::RopeSpec layer_rope_spec(const ModelConfig& cfg, int layer_i
 
 void launch_side_mhc(nn::Ctx& c, RuntimeState* state, const void* x_bf16, int tokens,
                      const weights::Dense& hc_fn, const float* hc_scale, const float* hc_bias,
-                     float* pre_out, float* post_out, float* comb_out,
+                     float* pre_out, float* post_out, float* comb_out, float* mix_parts,
                      const kernels::norm::mhc::Params& params) {
     if (c.is_measuring()) return;
     if (state != nullptr && state->side_stream.get() != nullptr && state->fork_ev.get() != nullptr &&
@@ -88,11 +89,11 @@ void launch_side_mhc(nn::Ctx& c, RuntimeState* state, const void* x_bf16, int to
         state->fork_ev.record(c.stream);
         CUDA_CHECK(cudaStreamWaitEvent(state->side_stream.get(), state->fork_ev.get(), 0));
         kernels::norm::mhc::compute_mixes(x_bf16, tokens, hc_fn.data, hc_scale, hc_bias, pre_out,
-                                          post_out, comb_out, params, state->side_stream.get());
+                                          post_out, comb_out, mix_parts, params, state->side_stream.get());
         state->join_ev.record(state->side_stream.get());
     } else {
         kernels::norm::mhc::compute_mixes(x_bf16, tokens, hc_fn.data, hc_scale, hc_bias, pre_out,
-                                          post_out, comb_out, params, c.stream);
+                                          post_out, comb_out, mix_parts, params, c.stream);
     }
 }
 
@@ -120,6 +121,30 @@ void accumulate_expert_freq(std::vector<int64_t>* freq_out, const int32_t* host_
     }
 }
 
+nn::Mlp shared_experts(const LayerWeights& lw, const ModelConfig& cfg, const gpu::Facts& facts, const gpu::Paths& paths) {
+    nn::Mlp mlp{};
+    mlp.fc1 = nn::Linear{.w = lw.shared_gate, .facts = &facts, .paths = &paths};
+    mlp.up = nn::Linear{.w = lw.shared_up, .facts = &facts, .paths = &paths};
+    mlp.fc2 = nn::Linear{.w = lw.shared_down, .facts = &facts, .paths = &paths};
+    mlp.act = nn::Activation::swiglu;
+    mlp.act_clamp = cfg.swiglu_limit;
+    return mlp;
+}
+
+bool has_shared_experts(const LayerWeights& lw) noexcept {
+    return lw.shared_gate.data != nullptr && lw.shared_up.data != nullptr && lw.shared_down.data != nullptr;
+}
+
+// Router and top-k of a layer whose experts are shared between card and CPUs.
+void route_spill(nn::Ctx& c, const LayerWeights& lw, const ModelConfig& cfg, const __nv_bfloat16* x, int tokens,
+                 const uint8_t* image_mask_dev, int32_t* idx, float* wts) {
+    auto logits = c.alloc<float>(tokens, cfg.experts);
+    if (c.is_measuring()) return;
+    kernels::blas::bf16_rows_f32(x, tokens, lw.router_w, cfg.experts, cfg.hidden, logits.data, c.stream);
+    kernels::moe::topk(logits.data, lw.router_bias, tokens, idx, wts, nullptr, c.stream, nn::moe_shape(cfg, false),
+                       cfg.router_score, cfg.routed_scaling_factor, lw.router_bias_vl, image_mask_dev);
+}
+
 bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                    const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                    const uint8_t* image_mask_dev, nn::Tensor<__nv_bfloat16> out,
@@ -131,15 +156,9 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
     const int hidden = cfg.hidden;
     auto tmp = c.scope();
 
-    const bool has_shared = lw.shared_gate.data != nullptr && lw.shared_up.data != nullptr &&
-                            lw.shared_down.data != nullptr;
+    const bool has_shared = has_shared_experts(lw);
     nn::Mlp shared_mlp{};
-    if (has_shared) {
-        shared_mlp.fc1 = nn::Linear{.w = lw.shared_gate, .facts = &facts, .paths = &paths};
-        shared_mlp.up = nn::Linear{.w = lw.shared_up, .facts = &facts, .paths = &paths};
-        shared_mlp.fc2 = nn::Linear{.w = lw.shared_down, .facts = &facts, .paths = &paths};
-        shared_mlp.act = nn::Activation::swiglu;
-    }
+    if (has_shared) shared_mlp = shared_experts(lw, cfg, facts, paths);
 
     nn::MoE moe_layer{};
     moe_layer.experts = lw.experts;
@@ -193,7 +212,37 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
     }
 
     cudaEvent_t down_ready = nullptr;
-    if (tokens <= max_decode_rows && lw.experts.w13 != nullptr) {
+    if (lw.spill_index >= 0) {
+        // The card computes the experts it holds and the CPUs the others, for up to 32 tokens at a time.
+        auto idx = c.alloc<int32_t>(tokens, cfg.top_k);
+        auto slot_idx = c.alloc<int32_t>(tokens, cfg.top_k);
+        auto wts = c.alloc<float>(tokens, cfg.top_k);
+        auto out_f32 = c.alloc<float>(tokens, hidden);
+        route_spill(c, lw, cfg, x.data, tokens, image_mask_dev, idx.data, wts.data);
+        for (int r0 = 0; r0 < tokens; r0 += k_spill_max_decode_rows) {
+            auto wave = c.scope();
+            const int n = std::min(k_spill_max_decode_rows, tokens - r0);
+            const std::size_t xo = static_cast<std::size_t>(r0) * hidden;
+            const std::size_t ko = static_cast<std::size_t>(r0) * cfg.top_k;
+            if (c.is_measuring()) {
+                moe_layer.decode_chunked(c, nn::Tensor<const __nv_bfloat16>{nullptr, n, hidden}, nullptr,
+                                         nullptr, nullptr, {});
+                break;
+            }
+            weights.spill_moe->record_layer_ring(
+                lw.spill_index, n, idx.data + ko, slot_idx.data + ko,
+                reinterpret_cast<const uint16_t*>(x.data + xo), c.stream, enable_pdl, r0 == 0);
+            moe_layer.decode_chunked(c, nn::Tensor<const __nv_bfloat16>{x.data + xo, n, hidden},
+                                     slot_idx.data + ko, wts.data + ko, out_f32.data + xo, {});
+            weights.spill_moe->record_layer_merge(lw.spill_index, n, idx.data + ko, wts.data + ko,
+                                                  out_f32.data + xo, false, nullptr, 0, c.stream,
+                                                  enable_pdl, r0 + n >= tokens);
+        }
+        if (!c.is_measuring()) {
+            kernels::norm::f32_to_bf16(out_f32.data, out.data,
+                                       static_cast<std::size_t>(tokens) * hidden, c.stream);
+        }
+    } else if (tokens <= max_decode_rows && lw.experts.w13 != nullptr) {
         auto logits = c.alloc<float>(tokens, cfg.experts);
         auto idx = c.alloc<int32_t>(tokens, cfg.top_k);
         auto slot_idx = c.alloc<int32_t>(tokens, cfg.top_k);
@@ -405,6 +454,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
     auto pre_b = c.alloc<float>(tokens, hc_count);
     auto post_mix = c.alloc<float>(tokens, hc_count);
     auto comb_mix = c.alloc<float>(tokens, hc_count * hc_count);
+    auto mix_parts = c.alloc<float>(1, static_cast<int>(kernels::norm::mhc::mix_scratch_floats(tokens, hc_count)));
     auto sub_in = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto norm_in = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto sub_out = c.alloc<__nv_bfloat16>(tokens, hidden);
@@ -447,7 +497,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                                    cudaMemcpyDeviceToDevice, c.stream));
     }
 
-    const kernels::norm::mhc::Params mhc_params{
+    kernels::norm::mhc::Params mhc_params{
         .hidden = hidden,
         .hc_count = hc_count,
         .sinkhorn_iters =
@@ -468,6 +518,24 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
 
     const int tap_first_layer = std::max(0, num_layers - 3);
     const int num_taps = num_layers - tap_first_layer;
+
+    const auto n = static_cast<std::size_t>(tokens);
+    const auto copy = [&](void* to, const void* from, std::size_t bytes) {
+        if (!c.is_measuring()) CUDA_CHECK(cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToDevice, c.stream));
+    };
+    if (args.half == LayerHalf::rest) {
+        const LayerWeights& lw = weights.layers[static_cast<std::size_t>(start_layer)];
+        copy(sub_out.data, args.span.moe_out, n * hidden * sizeof(__nv_bfloat16));
+        if (has_shared_experts(lw)) {
+            shared_experts(lw, cfg, facts, paths).add_to(c, nn::Tensor<const __nv_bfloat16>{args.span.norm_in, tokens, hidden}, sub_out);
+        }
+        const edit::Visit mlp_edit = edit_plan.mlp_at(start_layer);
+        if (mlp_edit.has_steer()) ek::add_steer_bf16(sub_out.data, mlp_edit.steer_vec, tokens, hidden, c.stream);
+        kernels::norm::mhc::post_expand(sub_out.data, x_cur.data, args.span.post_mix, args.span.comb_mix, tokens, hidden, hc_count,
+                                        x_nxt.data, c.stream);
+        copy(args.carry_x_dev, x_nxt.data, x_bytes);  // the carried pre-mix is the next layer's already
+        return;
+    }
 
     for (int l = start_layer; l < end_layer; ++l) {
         const LayerWeights& lw = weights.layers[static_cast<std::size_t>(l)];
@@ -492,8 +560,8 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                         execute_engram_layer_bf16(
                             lw.engram_host, lw.engram_gpu,
                             state->engram_stages[static_cast<std::size_t>(st_idx)], args.host_tokens,
-                            args.prev_tokens, args.image_mask_dev, x_cur.data, eng_emb.data,
-                            eng_kv.data, eng_blas.data, eng_blas.bytes, facts, paths, c.stream);
+                            args.prev_tokens, args.engram_reader, l, args.chunk_prompt_offset, args.image_mask_dev,
+                            x_cur.data, eng_emb.data, eng_kv.data, eng_blas.data, eng_blas.bytes, facts, paths, c.stream);
                     }
                 }
             }
@@ -507,8 +575,9 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                                      l - tap_first_layer, num_taps, c.stream);
         }
 
+        mhc_params.fn_is_f32 = lw.is_hc_fn_f32;
         launch_side_mhc(c, state, x_cur.data, tokens, lw.hc_attn_fn, lw.hc_attn_scale,
-                        lw.hc_attn_bias, nxt_pre.data, post_mix.data, comb_mix.data, mhc_params);
+                        lw.hc_attn_bias, nxt_pre.data, post_mix.data, comb_mix.data, mix_parts.data, mhc_params);
 
         if (!c.is_measuring()) {
             kernels::norm::mhc::pre_collapse(x_cur.data, cur_pre.data, tokens, hidden, hc_count,
@@ -667,13 +736,24 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
         }
 
         launch_side_mhc(c, state, x_nxt.data, tokens, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_bias,
-                        cur_pre.data, post_mix.data, comb_mix.data, mhc_params);
+                        cur_pre.data, post_mix.data, comb_mix.data, mix_parts.data, mhc_params);
 
         if (!c.is_measuring()) {
             kernels::norm::mhc::pre_collapse(x_nxt.data, nxt_pre.data, tokens, hidden, hc_count,
                                              sub_in.data, c.stream);
             kernels::norm::rms_norm(sub_in.data, lw.post_attn_norm, tokens, hidden,
                                     cfg.rms_norm_eps, norm_in.data, c.stream);
+        }
+
+        if (args.half == LayerHalf::attention) {
+            route_spill(c, lw, cfg, norm_in.data, tokens, args.image_mask_dev, args.span.ids, args.span.wts);
+            join_side_mhc(c, state);
+            copy(args.carry_x_dev, x_nxt.data, x_bytes);
+            copy(args.carry_pre_dev, cur_pre.data, pre_bytes);
+            copy(args.span.norm_in, norm_in.data, n * hidden * sizeof(__nv_bfloat16));
+            copy(args.span.post_mix, post_mix.data, n * hc_count * sizeof(float));
+            copy(args.span.comb_mix, comb_mix.data, n * hc_count * hc_count * sizeof(float));
+            return;
         }
 
         const bool joined_side = run_layer_moe(
@@ -748,14 +828,12 @@ void run_layer_kv_warm(nn::Ctx& c, const LoadedWeights& weights, RuntimeState& s
     if (!c.is_measuring()) {
         kernels::norm::rms_norm(kv_raw.data, lw.kv_norm, tokens, cfg.head_dim, cfg.rms_norm_eps,
                                 kv_normed.data, c.stream);
-        void* ring = state.window_rings[static_cast<std::size_t>(layer)].data();
-        if (state.kv_fmt == kernels::attn::mla::LatentKvFormat::fp16) {
-            kernels::attn::mla::pack_window_fp16(kv_normed.data, tokens, pos_base, state.ring_slots,
-                                                 ring, c.stream, nullptr);
-        } else {
-            kernels::attn::mla::pack_window_fp8(kv_normed.data, tokens, pos_base, state.ring_slots,
-                                                ring, c.stream, nullptr);
-        }
+        nn::DualLatentCacheView view{};
+        view.window_ring = state.window_rings[static_cast<std::size_t>(layer)].data();
+        view.ring_slots = state.ring_slots;
+        view.kv_format = state.kv_fmt;
+        nn::store_window_rows(c, kv_normed, layer_rope_spec(cfg, layer), cfg.head_dim,
+                              cfg.rotary_dim > 0 ? cfg.rotary_dim : k_rope_dim, pos_base, view);
     }
 }
 

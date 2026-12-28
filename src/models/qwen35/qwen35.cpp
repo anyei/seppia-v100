@@ -105,7 +105,7 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                 *cfg_.vision_path, cfg_.facts, cfg_.profile.precision.paths,
                 cfg_.profile.precision.vision, stream_.get(),
                 cfg_.vision_mode == gpu::VisionMode::resident,
-                vision::VitMergerConfig::standard_27l(), cfg_.vision_layout);
+                vision::VitMergerConfig::standard_27l(model_.hidden), cfg_.vision_layout);
         } else if (cfg_.is_vision_explicit) {
             throw std::invalid_argument(
                 "qwen35: explicit vision mode requested without vision weights");
@@ -117,7 +117,8 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             return lw.moe.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
                    lw.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
         });
-    init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, has_s8tc_moe, true);
+    init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, has_s8tc_moe,
+                    !has_dense_ffn(model_));
 }
 
 Qwen35Runtime::~Qwen35Runtime() noexcept {

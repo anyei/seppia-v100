@@ -10,6 +10,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "core/perf.h"
 #include "core/uploader.h"
 #include "core/vmm.h"
@@ -1393,6 +1394,13 @@ weights::DenseFormat resolve_dense_format(const RuntimeConfig& cfg) {
     return model::resolve_online_format(fmt, cfg.facts);
 }
 
+void load_dense_ffn(WeightLoader& ld, const std::string& gp, int inter, int hidden, MoeWeights& to) {
+    SEPPIA_CHECK(ld.is_gguf(), "qwen35: the dense models load from GGUF files only");
+    to.shared_gate = ld.dense(gp + "ffn_gate.weight", inter, hidden);
+    to.shared_up = ld.dense(gp + "ffn_up.weight", inter, hidden);
+    to.shared_down = ld.dense(gp + "ffn_down.weight", hidden, inter);
+}
+
 void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
                      Stream stream) {
     if (w.moe_host_layers <= 0) return;
@@ -1685,17 +1693,28 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                         lw.gdn.qkv_z =
                             ld.dense(gp + "attn_qkv_gate.weight", gdn_qkv_dim + gdn_val_dim, hidden);
                     } else {
-                        lw.gdn.qkv = ld.dense(gp + "attn_qkv.weight", gdn_qkv_dim, hidden);
-                        lw.gdn.z = ld.dense(gp + "attn_gate.weight", gdn_val_dim, hidden);
+                        // One matrix where both have the same format: one kernel less per layer.
+                        lw.gdn.qkv_z = ld.dense_stacked({{gp + "attn_qkv.weight", gdn_qkv_dim},
+                                                         {gp + "attn_gate.weight", gdn_val_dim}},
+                                                        hidden, false);
+                        if (lw.gdn.qkv_z.data == nullptr) {
+                            lw.gdn.qkv = ld.dense(gp + "attn_qkv.weight", gdn_qkv_dim, hidden);
+                            lw.gdn.z = ld.dense(gp + "attn_gate.weight", gdn_val_dim, hidden);
+                        }
                     }
                     if (has_ba) {
                         lw.gdn.ba = ld.dense(gp + "ssm_beta_alpha.weight", 2 * gdn_v_heads, hidden,
                                              {.force_fmt = weights::DenseFormat::bf16});
                     } else {
-                        lw.gdn.b = ld.dense(gp + "ssm_beta.weight", gdn_v_heads, hidden,
-                                            {.force_fmt = weights::DenseFormat::bf16});
-                        lw.gdn.a = ld.dense(gp + "ssm_alpha.weight", gdn_v_heads, hidden,
-                                            {.force_fmt = weights::DenseFormat::bf16});
+                        lw.gdn.ba = ld.dense_stacked({{gp + "ssm_beta.weight", gdn_v_heads},
+                                                      {gp + "ssm_alpha.weight", gdn_v_heads}},
+                                                     hidden, false, false);
+                        if (lw.gdn.ba.data == nullptr) {
+                            lw.gdn.b = ld.dense(gp + "ssm_beta.weight", gdn_v_heads, hidden,
+                                                {.force_fmt = weights::DenseFormat::bf16});
+                            lw.gdn.a = ld.dense(gp + "ssm_alpha.weight", gdn_v_heads, hidden,
+                                                {.force_fmt = weights::DenseFormat::bf16});
+                        }
                     }
                 }
                 lw.gdn.conv_w =
@@ -1773,7 +1792,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         std::vector<cuda::PinnedHost>* host_pool = on_host ? &w->moe_pinned : nullptr;
         const void* w13_host = nullptr;
         const void* w2_host = nullptr;
-        if (is_gguf) {
+        if (has_dense_ffn(model)) {
+            load_dense_ffn(ld, gp, moe_inter, hidden, lw.moe);
+        } else if (is_gguf) {
             lw.moe.router_w = ld.bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden);
             lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden, {}, host_pool,
                                                   &w13_host, &w2_host);
@@ -1806,10 +1827,12 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             lw.moe.shared_gate_inp = ld.dense(mp + "shared_expert_gate.weight", 1, hidden,
                                               {.force_fmt = weights::DenseFormat::bf16});
         }
-        lw.moe.expert_lora = ld.load_experts_lora(il, moe_inter, hidden);
-        w->resolved_policy.w13_expert[static_cast<std::size_t>(il)] = lw.moe.experts.w13_format;
-        w->resolved_policy.w2_expert[static_cast<std::size_t>(il)] = lw.moe.experts.w2_format;
-        repack_jobs.push_back(RepackJob{il, w13_host, w2_host, on_host});
+        if (!has_dense_ffn(model)) {
+            lw.moe.expert_lora = ld.load_experts_lora(il, moe_inter, hidden);
+            w->resolved_policy.w13_expert[static_cast<std::size_t>(il)] = lw.moe.experts.w13_format;
+            w->resolved_policy.w2_expert[static_cast<std::size_t>(il)] = lw.moe.experts.w2_format;
+            repack_jobs.push_back(RepackJob{il, w13_host, w2_host, on_host});
+        }
         if (((il + 1) % 8) == 0 || il + 1 == model.num_layers) {
             log::progress("load", "done=" + std::to_string(il + 1) +
                                       " total=" + std::to_string(model.num_layers) +
@@ -1818,6 +1841,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     }
 
     w->has_mtp_tensors = native_drafter(bundle, model) == draft::Kind::mtp;
+    if (const auto* file = bundle.gguf(); file != nullptr && has_dense_ffn(model)) {
+        w->model_id = parse::ascii_lower(file->kv_string("general.name").value_or("qwen3.5-dense"));
+        std::replace(w->model_id.begin(), w->model_id.end(), ' ', '-');
+    }
 
     ld.flush();
     uploader.drain();
@@ -1925,13 +1952,17 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
         lw.attn.k_norm =
             ld.norm_f32(gp + "attn_k_norm.weight", static_cast<std::size_t>(head_dim), false);
 
-        lw.moe.router_w = ld.bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden);
-        lw.moe.experts = ld.experts_for_layer(mtp_idx, experts, moe_inter, hidden);
-        lw.moe.shared_gate = ld.dense(gp + "ffn_gate_shexp.weight", sh_inter, hidden);
-        lw.moe.shared_up = ld.dense(gp + "ffn_up_shexp.weight", sh_inter, hidden);
-        lw.moe.shared_down = ld.dense(gp + "ffn_down_shexp.weight", hidden, sh_inter);
-        lw.moe.shared_gate_inp = ld.dense(gp + "ffn_gate_inp_shexp.weight", 1, hidden,
-                                          {.force_fmt = weights::DenseFormat::bf16});
+        if (has_dense_ffn(model)) {
+            load_dense_ffn(ld, gp, moe_inter, hidden, lw.moe);
+        } else {
+            lw.moe.router_w = ld.bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden);
+            lw.moe.experts = ld.experts_for_layer(mtp_idx, experts, moe_inter, hidden);
+            lw.moe.shared_gate = ld.dense(gp + "ffn_gate_shexp.weight", sh_inter, hidden);
+            lw.moe.shared_up = ld.dense(gp + "ffn_up_shexp.weight", sh_inter, hidden);
+            lw.moe.shared_down = ld.dense(gp + "ffn_down_shexp.weight", hidden, sh_inter);
+            lw.moe.shared_gate_inp = ld.dense(gp + "ffn_gate_inp_shexp.weight", 1, hidden,
+                                              {.force_fmt = weights::DenseFormat::bf16});
+        }
     } else {
         const std::string lp = "mtp.layers.0.";
         w->enorm = ld.norm_f32("mtp.pre_fc_norm_embedding.weight",

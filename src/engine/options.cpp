@@ -969,7 +969,10 @@ ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
     }
     const weights::Policy policy =
         resolve_weight_policy(options, profile.precision.dense, profile.is_embed_host, model);
-    return ResolvedOptions{options, profile, policy};
+    ResolvedOptions out{options, profile, policy};
+    // Below sm_80 the 1-bit products are emulated. Measured on a V100 with a Q6_K head of 2,048 columns: the int8 head is faster.
+    if (!out.options.use_pruned_unembed.has_value()) out.options.use_pruned_unembed = facts.cc_major == 0 || facts.cc_major >= 8;
+    return out;
 }
 
 std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions& resolved,
@@ -1030,7 +1033,7 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
         .config = detected.config,
         .profile = resolved.profile,
         .has_drafter = has_drafter,
-        .use_pruned_unembed = options.use_pruned_unembed,
+        .use_pruned_unembed = options.use_pruned_unembed.value_or(true),
         .drafter_vocab_override = options.drafter.vocab_override,
         .dense_repack = options.overrides.dense_repack,
         .weight_policy = resolved.weight_policy,
@@ -1442,6 +1445,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
                 resolved.options.max_batch_slots ? resolved.options.max_batch_slots : 2,
             .checkpoint_slots = checkpoint_cap,
             .target_checkpoint_slots = target_checkpoints,
+            .protected_checkpoint_slots = std::max(1, resolved.options.checkpoint_slots.value_or(1)),
             .max_spec_verify_rows =
                 std::min(batch.max_spec_verify_rows, draft::k_batch_max_verify_rows),
             .hybrid_max_decode_rows = models::k_spill_max_decode_rows,

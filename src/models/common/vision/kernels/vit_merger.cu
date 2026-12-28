@@ -4,6 +4,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/mma.cuh"
+#include "models/common/vision/kernels/attention_sm70.cuh"
 #include "models/common/vision/kernels/device.cuh"
 #include "models/common/vision/kernels.h"
 
@@ -465,6 +466,7 @@ dequant_int4_to_fp8_kernel(const void* __restrict__ w_q4, const float* __restric
     }
 }
 
+template <bool Tiles>
 __global__ void __launch_bounds__(k_row_threads)
 qkv_post_kernel(const float* __restrict__ qkv, const float* __restrict__ bias,
                 const float* __restrict__ x_scale, const float* __restrict__ w_scale,
@@ -500,16 +502,21 @@ qkv_post_kernel(const float* __restrict__ qkv, const float* __restrict__ bias,
         const int j = pair - head * k_half_d;
         const int c0 = head * k_head_dim + j;
         const int c1 = c0 + k_half_d;
-        const std::size_t dst0 =
-            (static_cast<std::size_t>(head) * seq_padded + token) * k_head_dim_pad + j;
-        const std::size_t dst1 = dst0 + k_half_d;
+        const auto put = [&](uint16_t* dst, bool is_v, int d, float x) {
+            if constexpr (Tiles) {
+                dst[static_cast<std::size_t>(head) * seq_padded * k_head_dim + vision::f16_tile_index<k_head_dim>(token, d, is_v)] =
+                    __half_as_ushort(__float2half_rn(x));
+            } else {
+                dst[(static_cast<std::size_t>(head) * seq_padded + token) * k_head_dim_pad + d] = f32_to_bf16_bits(x);
+            }
+        };
         if (!valid) {
-            q[dst0] = 0;
-            q[dst1] = 0;
-            k[dst0] = 0;
-            k[dst1] = 0;
-            v[dst0] = 0;
-            v[dst1] = 0;
+            put(q, false, j, 0.0f);
+            put(q, false, j + k_half_d, 0.0f);
+            put(k, false, j, 0.0f);
+            put(k, false, j + k_half_d, 0.0f);
+            put(v, true, j, 0.0f);
+            put(v, true, j + k_half_d, 0.0f);
             continue;
         }
         const float sn = sh_sn[j];
@@ -529,14 +536,15 @@ qkv_post_kernel(const float* __restrict__ qkv, const float* __restrict__ bias,
         const float va = fmaf(x[2 * k_hidden + c0], sv0, bias[2 * k_hidden + c0]);
         const float vb = fmaf(x[2 * k_hidden + c1], sv1, bias[2 * k_hidden + c1]);
 
-        q[dst0] = f32_to_bf16_bits(fmaf(qa, cs, -qb * sn));
-        q[dst1] = f32_to_bf16_bits(fmaf(qa, sn, qb * cs));
-        k[dst0] = f32_to_bf16_bits(fmaf(ka, cs, -kb * sn));
-        k[dst1] = f32_to_bf16_bits(fmaf(ka, sn, kb * cs));
-        v[dst0] = f32_to_bf16_bits(va);
-        v[dst1] = f32_to_bf16_bits(vb);
+        put(q, false, j, fmaf(qa, cs, -qb * sn));
+        put(q, false, j + k_half_d, fmaf(qa, sn, qb * cs));
+        put(k, false, j, fmaf(ka, cs, -kb * sn));
+        put(k, false, j + k_half_d, fmaf(ka, sn, kb * cs));
+        put(v, true, j, va);
+        put(v, true, j + k_half_d, vb);
     }
 
+    if constexpr (Tiles) return;
     const int pad_elems = k_heads * (k_head_dim_pad - k_head_dim);
     if (static_cast<int>(threadIdx.x) < pad_elems) {
         const int head = static_cast<int>(threadIdx.x) >> 3;
@@ -1018,7 +1026,7 @@ void dequant_nvfp4_to_fp8(const void* w_q4, const uint8_t* e4m3_scales, int rows
 void qkv_post(const float* qkv_f32, const float* bias_f32, const float* x_scale,
               const float* w_scale, const float* inv_freq_f32, int rows, int cols, int token_base,
               int token_count, int seq_padded, uint16_t* q_bf16, uint16_t* k_bf16,
-              uint16_t* v_bf16, Stream stream) {
+              uint16_t* v_bf16, Stream stream, bool f16_tiles) {
     SEPPIA_CHECK(rows > 0 && cols > 0 && token_base >= 0 && token_count >= 0 &&
                      token_base + token_count <= seq_padded,
                  "vision_kernels::qkv_post: invalid dimensions");
@@ -1026,10 +1034,17 @@ void qkv_post(const float* qkv_f32, const float* bias_f32, const float* x_scale,
     SEPPIA_CHECK(qkv_f32 != nullptr && bias_f32 != nullptr && inv_freq_f32 != nullptr &&
                      q_bf16 != nullptr && k_bf16 != nullptr && v_bf16 != nullptr,
                  "vision_kernels::qkv_post: null pointer");
-    qkv_post_kernel<<<static_cast<unsigned>(token_count), k_row_threads, 0, stream>>>(
+    const auto fn = f16_tiles ? qkv_post_kernel<true> : qkv_post_kernel<false>;
+    fn<<<static_cast<unsigned>(token_count), k_row_threads, 0, stream>>>(
         qkv_f32, bias_f32, x_scale, w_scale, inv_freq_f32, cols, 4 * rows * cols, token_base,
         seq_padded, q_bf16, k_bf16, v_bf16);
     CUDA_CHECK(cudaGetLastError());
+}
+
+bool wants_f16_tiles() { return vision::wants_f16_tiles(); }
+
+void attention_f16_tiles(const uint16_t* q, const uint16_t* k, const uint16_t* v, int seq_valid, int seq_padded, uint16_t* out_bf16, Stream stream) {
+    vision::attention_f16_tiles<k_head_dim, k_hidden>(q, k, v, seq_valid, seq_padded, out_bf16, stream);
 }
 
 void flash_attention(const uint16_t* q_bf16, const uint16_t* k_bf16, const uint16_t* v_bf16,
@@ -1129,6 +1144,7 @@ void attention_block(float* h_f32, int rows, int cols, int seq_padded, gpu::Visi
                      scratch.v_bf16 != nullptr,
                  "vision_kernels::attention_block: null pointer");
 
+    const bool tiles = wants_f16_tiles();
     const bool fp8_qkv = use_fp8_gemm(fmt, blas, weights.wqkv_row_scale, weights.wqkv_inv_row_scale) &&
                          scratch.x_fp8 != nullptr && scratch.x_scale != nullptr;
     const uint16_t* wqkv_bf16 = nullptr;
@@ -1154,19 +1170,18 @@ void attention_block(float* h_f32, int rows, int cols, int seq_padded, gpu::Visi
             SEPPIA_CHECK(ok, "vision_kernels::attention_block: qkv fp8_gemm failed");
             qkv_post(scratch.gemm_f32, weights.bqkv, scratch.x_scale, weights.wqkv_row_scale,
                      weights.inv_freq, rows, cols, t0, c, seq_padded, scratch.q_bf16,
-                     scratch.k_bf16, scratch.v_bf16, stream);
+                     scratch.k_bf16, scratch.v_bf16, stream, tiles);
         } else {
             layernorm(h_slice, weights.ln_w, weights.ln_b, c, scratch.xb_bf16, false, stream);
             gemm_bf16(scratch.xb_bf16, k_hidden, wqkv_bf16, k_hidden, scratch.gemm_f32,
                       3 * k_hidden, true, c, 3 * k_hidden, k_hidden, blas, stream);
             qkv_post(scratch.gemm_f32, weights.bqkv, nullptr, nullptr, weights.inv_freq, rows, cols,
-                     t0, c, seq_padded, scratch.q_bf16, scratch.k_bf16, scratch.v_bf16, stream);
+                     t0, c, seq_padded, scratch.q_bf16, scratch.k_bf16, scratch.v_bf16, stream, tiles);
         }
     }
 
     auto* attn_bf16 = reinterpret_cast<uint16_t*>(scratch.gemm_f32);
-    flash_attention(scratch.q_bf16, scratch.k_bf16, scratch.v_bf16, seq_valid, seq_padded,
-                    attn_bf16, stream);
+    (tiles ? attention_f16_tiles : flash_attention)(scratch.q_bf16, scratch.k_bf16, scratch.v_bf16, seq_valid, seq_padded, attn_bf16, stream);
 
     const bool fp8_o = use_fp8_gemm(fmt, blas, weights.wo_row_scale, weights.wo_inv_row_scale) &&
                        scratch.x_fp8 != nullptr && scratch.x_scale != nullptr;
@@ -1273,6 +1288,7 @@ void layer_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFo
                  "vision_kernels::layer_block: invalid dimensions");
     SEPPIA_CHECK(attn_bf16 != nullptr, "vision_kernels::layer_block: null attn_bf16");
 
+    const bool tiles = wants_f16_tiles();
     const bool fp8_qkv = use_fp8_gemm(fmt, blas, aw.wqkv_row_scale, aw.wqkv_inv_row_scale) &&
                          as.x_fp8 != nullptr && as.x_scale != nullptr;
     const uint16_t* wqkv_bf16 = nullptr;
@@ -1296,17 +1312,17 @@ void layer_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFo
                 blas.gemm_path, blas.sms);
             SEPPIA_CHECK(ok, "vision_kernels::layer_block: qkv fp8_gemm failed");
             qkv_post(as.gemm_f32, aw.bqkv, as.x_scale, aw.wqkv_row_scale, aw.inv_freq, rows, cols,
-                     t0, c, seq_padded, as.q_bf16, as.k_bf16, as.v_bf16, stream);
+                     t0, c, seq_padded, as.q_bf16, as.k_bf16, as.v_bf16, stream, tiles);
         } else {
             layernorm(h_slice, aw.ln_w, aw.ln_b, c, as.xb_bf16, false, stream);
             gemm_bf16(as.xb_bf16, k_hidden, wqkv_bf16, k_hidden, as.gemm_f32, 3 * k_hidden, true, c,
                       3 * k_hidden, k_hidden, blas, stream);
             qkv_post(as.gemm_f32, aw.bqkv, nullptr, nullptr, aw.inv_freq, rows, cols, t0, c,
-                     seq_padded, as.q_bf16, as.k_bf16, as.v_bf16, stream);
+                     seq_padded, as.q_bf16, as.k_bf16, as.v_bf16, stream, tiles);
         }
     }
 
-    flash_attention(as.q_bf16, as.k_bf16, as.v_bf16, seq_valid, seq_padded, attn_bf16, stream);
+    (tiles ? attention_f16_tiles : flash_attention)(as.q_bf16, as.k_bf16, as.v_bf16, seq_valid, seq_padded, attn_bf16, stream);
 
     const bool fp8_o = use_fp8_gemm(fmt, blas, aw.wo_row_scale, aw.wo_inv_row_scale) &&
                        as.x_fp8 != nullptr && as.x_scale != nullptr;
@@ -1395,10 +1411,10 @@ void layer_block(float* h_f32, int rows, int cols, int seq_padded, gpu::VisionFo
 }
 
 void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionFormat fmt,
-                   const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16,
+                   const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16, int out_hidden,
                    const BlasScratch& blas, Stream stream) {
-    SEPPIA_CHECK(tiles > 0 && tiles_padded >= tiles && (tiles_padded % 16) == 0,
-                 "vision_kernels::merge_project: invalid tile counts");
+    SEPPIA_CHECK(tiles > 0 && tiles_padded >= tiles && (tiles_padded % 16) == 0 && out_hidden > 0 && (out_hidden % 128) == 0,
+                 "vision_kernels::merge_project: invalid tile counts or output width");
     SEPPIA_CHECK(h_f32 != nullptr && weights.post_ln_w != nullptr && weights.post_ln_b != nullptr &&
                      weights.proj_in != nullptr && weights.proj_in_bias != nullptr &&
                      weights.proj_out != nullptr && weights.proj_out_bias != nullptr &&
@@ -1435,7 +1451,7 @@ void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionF
                          ActKind::gelu_exact, mid_fp8, scratch.x_scale, stream);
             gemm_n_chunked(nullptr, mid_fp8, weights.proj_out, weights.proj_out_scale,
                            weights.proj_out_row_scale, weights.proj_out_inv_row_scale, fmt,
-                           scratch.w_bf16, scratch.gemm_f32, k_llm_hidden, c, k_llm_hidden,
+                           scratch.w_bf16, scratch.gemm_f32, out_hidden, c, out_hidden,
                            k_merged, blas, stream);
         } else {
             bias_act(scratch.gemm_f32, weights.proj_in_bias, fp8_in ? scratch.x_scale : nullptr,
@@ -1443,12 +1459,12 @@ void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionF
                      ActKind::gelu_exact, scratch.mid_bf16, stream);
             gemm_n_chunked(scratch.mid_bf16, nullptr, weights.proj_out, weights.proj_out_scale,
                            weights.proj_out_row_scale, nullptr, fmt, scratch.w_bf16,
-                           scratch.gemm_f32, k_llm_hidden, c, k_llm_hidden, k_merged, blas, stream);
+                           scratch.gemm_f32, out_hidden, c, out_hidden, k_merged, blas, stream);
         }
 
-        uint16_t* out_slice = out_bf16 + static_cast<std::size_t>(t0) * k_llm_hidden;
+        uint16_t* out_slice = out_bf16 + static_cast<std::size_t>(t0) * out_hidden;
         bias_act(scratch.gemm_f32, weights.proj_out_bias, fp8_out ? scratch.x_scale : nullptr,
-                 fp8_out ? weights.proj_out_row_scale : nullptr, c, k_llm_hidden, k_llm_hidden,
+                 fp8_out ? weights.proj_out_row_scale : nullptr, c, out_hidden, out_hidden,
                  ActKind::none, out_slice, stream);
     }
 }

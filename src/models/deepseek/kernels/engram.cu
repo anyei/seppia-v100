@@ -91,6 +91,23 @@ dequant_engram_iq4_nl_kernel(const uint8_t* __restrict__ src, int total_rows, in
 }
 
 __global__ void __launch_bounds__(256)
+dequant_engram_q8_0_kernel(const uint8_t* __restrict__ src, int total_rows, int head_dim,
+                           __nv_bfloat16* __restrict__ dst) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= total_rows) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const std::size_t n_blk = static_cast<std::size_t>(head_dim / 32);
+    const auto* blocks = reinterpret_cast<const kernels::BlockQ8_0*>(
+        src + static_cast<std::size_t>(row) * (n_blk * sizeof(kernels::BlockQ8_0)));
+    __nv_bfloat16* optr = dst + static_cast<std::size_t>(row) * head_dim;
+    for (int d = tid; d < head_dim; d += 256) {
+        const auto& b = blocks[d >> 5];
+        optr[d] = __float2bfloat16_rn(static_cast<float>(b.qs[d & 31]) *
+                                      kernels::quant_f16_to_f32(b.d));
+    }
+}
+
+__global__ void __launch_bounds__(256)
 dequant_engram_q5_k_kernel(const uint8_t* __restrict__ src, int total_rows, int head_dim,
                            __nv_bfloat16* __restrict__ dst) {
     const int row = static_cast<int>(blockIdx.x);
@@ -312,6 +329,10 @@ void dequant_rows(const void* raw_dev, int tokens, int total_heads, int head_dim
             break;
         case weights::Storage::iq4_nl:
             dequant_engram_iq4_nl_kernel<<<grid, 256, 0, stream>>>(
+                static_cast<const uint8_t*>(raw_dev), total_rows, head_dim, dst);
+            break;
+        case weights::Storage::q8_0:
+            dequant_engram_q8_0_kernel<<<grid, 256, 0, stream>>>(
                 static_cast<const uint8_t*>(raw_dev), total_rows, head_dim, dst);
             break;
         case weights::Storage::q5_k:

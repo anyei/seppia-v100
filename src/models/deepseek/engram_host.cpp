@@ -11,6 +11,8 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <cstring>
+#include <utility>
 
 namespace seppia::models::deepseek {
 namespace {
@@ -417,6 +419,8 @@ std::size_t engram_storage_row_bytes(weights::Storage storage, int head_dim) {
             return (d / 32u) * 17u;
         case weights::Storage::iq4_nl:
             return (d / 32u) * 18u;
+        case weights::Storage::q8_0:
+            return (d / 32u) * 34u;
         case weights::Storage::q5_k:
             if (head_dim < 256 || (head_dim % 256) != 0) {
                 throw std::invalid_argument(
@@ -497,6 +501,101 @@ void EngramHostTable::bind_memory_view(const EngramParams& params, const std::by
     params_ = params;
     storage_ = storage;
     table_.set_memory_view(data, row_count, engram_storage_row_bytes(storage, params.cfg.head_dim));
+}
+
+EngramReader::EngramReader(std::vector<Table> tables, std::span<const int32_t> tokens,
+                           std::span<const int32_t> prev_tokens, int span_tokens, int piece_tokens, int threads,
+                           int max_pieces_ahead)
+    : tables_(std::move(tables)), tokens_(tokens.begin(), tokens.end()), prev_(prev_tokens.begin(), prev_tokens.end()),
+      max_ahead_(static_cast<std::size_t>(std::max(1, max_pieces_ahead))) {
+    SEPPIA_CHECK(span_tokens > 0 && piece_tokens > 0 && threads > 0, "deepseek: bad sizes for reading Engram rows ahead");
+    const int total = static_cast<int>(tokens_.size());
+    for (int s = 0; s < total; s += span_tokens) {
+        const int end = std::min(total, s + span_tokens);
+        for (const Table& t : tables_) {
+            for (int b = s; b < end; b += piece_tokens) {
+                Piece p{};
+                p.table = &t;
+                p.begin = b;
+                p.count = std::min(piece_tokens, end - b);
+                pieces_.push_back(std::move(p));
+            }
+        }
+    }
+    try {
+        for (int i = 0; i < threads && !pieces_.empty(); ++i) threads_.emplace_back(&EngramReader::run, this);
+    } catch (...) {
+        // Fewer threads do as well; without any, take() leaves the reading to the caller.
+    }
+}
+
+EngramReader::~EngramReader() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    for (std::thread& t : threads_) t.join();
+}
+
+void EngramReader::run() noexcept {
+    for (;;) {
+        std::size_t i = 0;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [&] {
+                next_read_ = std::max(next_read_, next_take_);
+                return stop_ || next_read_ >= pieces_.size() || next_read_ < next_take_ + max_ahead_;
+            });
+            if (stop_ || next_read_ >= pieces_.size()) return;
+            i = next_read_++;
+        }
+        const Piece& p = pieces_[i];
+        std::vector<std::byte> rows;
+        std::exception_ptr err;
+        try {
+            const EngramHostTable& host = *p.table->host;
+            const auto at = static_cast<std::size_t>(p.begin), n = static_cast<std::size_t>(p.count);
+            std::vector<uint64_t> ids(n * static_cast<std::size_t>(host.params().total_heads));
+            // Eight tokens back, as the callers of hash_engram_tokens keep them.
+            std::vector<int32_t> prev(prev_);
+            prev.insert(prev.end(), tokens_.begin() + static_cast<std::ptrdiff_t>(at > 8 ? at - 8 : 0),
+                        tokens_.begin() + static_cast<std::ptrdiff_t>(at));
+            hash_engram_tokens(host.params(), std::span<const int32_t>(tokens_).subspan(at, n), prev, ids);
+            rows.resize(ids.size() * host.row_bytes());
+            host.gather_rows(ids, rows.data());
+        } catch (...) {
+            err = std::current_exception();
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pieces_[i].rows = std::move(rows);
+            pieces_[i].done = true;
+            if (err && !err_) err_ = err;
+        }
+        cv_.notify_all();
+    }
+}
+
+bool EngramReader::take(int layer, int begin, int count, std::byte* dst) {
+    std::vector<std::byte> rows;
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        std::size_t i = next_take_;
+        while (i < pieces_.size() && !(pieces_[i].table->layer == layer && pieces_[i].begin == begin && pieces_[i].count == count)) ++i;
+        if (threads_.empty() || i == pieces_.size()) return false;
+        // Pieces nobody asked for are dropped, so that the readers go on.
+        for (std::size_t k = next_take_; k < i; ++k) std::vector<std::byte>().swap(pieces_[k].rows);
+        next_take_ = i;
+        cv_.notify_all();
+        cv_.wait(lk, [&] { return pieces_[i].done || err_; });
+        if (err_) std::rethrow_exception(err_);
+        rows = std::move(pieces_[i].rows);
+        next_take_ = i + 1;
+    }
+    cv_.notify_all();
+    std::memcpy(dst, rows.data(), rows.size());
+    return true;
 }
 
 }  // namespace seppia::models::deepseek

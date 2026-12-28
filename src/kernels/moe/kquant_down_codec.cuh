@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/moe/decode_formats.cuh"
+#include "kernels/common/sm70.cuh"
 
 namespace seppia::kernels::moe::detail {
 

@@ -458,9 +458,14 @@ __device__ __forceinline__ void wgemm_q8_body(const WgemmQ8Args& g,
     }
 }
 
+// Two blocks per SM cap a kernel at 128 registers. The emulated m16n8k16 of sm_70 needs more, and
+// spills in the inner loop, so one block with up to 255 registers is faster there. The s8tc form
+// measured slower that way and keeps two.
+constexpr int q8_min_blocks(bool s8tc) noexcept { return SEPPIA_SM70_SHIMS && !s8tc ? 1 : 2; }
+
 template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap,
           bool k_s8tc = false, bool k_nongated = false, bool k_col_g32 = false>
-__global__ void __launch_bounds__(k_nt, 2)
+__global__ void __launch_bounds__(k_nt, q8_min_blocks(k_s8tc))
 wgemm_q8_kernel(const WgemmQ8Args g) {
     wgemm_q8_body<k_fmt, k_mode, k_split, k_tm, k_softcap, k_s8tc, k_nongated, k_col_g32, false>(
         g, nullptr);
@@ -468,7 +473,7 @@ wgemm_q8_kernel(const WgemmQ8Args g) {
 
 template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, bool k_softcap, bool k_s8tc = false,
           bool k_nongated = false, bool k_col_g32 = false>
-__global__ void __launch_bounds__(k_nt, 2)
+__global__ void __launch_bounds__(k_nt, q8_min_blocks(k_s8tc))
 wgemm_q8_factor_kernel(const WgemmQ8Args g, const float* __restrict__ factors) {
     wgemm_q8_body<k_fmt, k_mode, k_split, 32, k_softcap, k_s8tc, k_nongated, k_col_g32, true>(
         g, factors);
@@ -639,7 +644,7 @@ void run_wgemm_q8(const void* codes, const float* factors, ExpertFormat fmt, Gat
 
 bool wgemm_q8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                         const LaunchPolicy& policy, const Shape& shape) noexcept {
-    if (policy.cc < 80) return false;
+    if (policy.cc < 70) return false;
     if (is_up && !is_supported_moe_act_layout(layout, shape.act)) return false;
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? w13_rows(layout, shape.inter) : shape.hidden;

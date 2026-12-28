@@ -551,6 +551,8 @@ void set_env(const char* name, const char* value);
 void unset_env(const char* name);
 
 uint64_t process_id() noexcept;
+// What the storage delivered to this process, page faults on mapped files included, page cache hits not. Nothing where it is unknown.
+std::optional<uint64_t> process_disk_read_bytes();
 std::string hex_u64(uint64_t value);
 std::string local_time_hms_ms();
 std::string utc_time_iso8601_ms();

@@ -447,6 +447,140 @@ router_softmax_256_mma_fused_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
+// warp_softmax_top8_256_cg in loops: a sixth of the instructions.
+__device__ __forceinline__ void warp_softmax_top8_256_compact(const float* __restrict__ lrow, int32_t* __restrict__ irow,
+                                                              float* __restrict__ wrow) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const auto* const v4 = reinterpret_cast<const float4*>(lrow + lane * 8);
+    const float4 a = __ldcg(v4), b = __ldcg(v4 + 1);
+    const float vals[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    uint32_t ord[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) ord[i] = isnan(vals[i]) ? 1u : float_order_key(vals[i]);
+    float sel_v = 0.0f, max_v = 0.0f;
+    int32_t sel_i = 0;
+#pragma unroll 1
+    for (int r = 0; r < 8; ++r) {
+        uint32_t mine = 0u;
+        int slot = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (ord[i] > mine) {
+                mine = ord[i];
+                slot = i;
+            }
+        }
+        const uint32_t best = warp_reduce_max_u32(mine);
+        const int win = __ffs(__ballot_sync(0xFFFFFFFFu, mine == best)) - 1;  // equal values: the lowest expert
+        const int32_t id = __shfl_sync(0xFFFFFFFFu, lane * 8 + slot, win);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (id == lane * 8 + i) ord[i] = 0u;
+        }
+        const float v = f32_from_order_key(best);
+        if (r == 0) max_v = v;
+        if (lane == r) {
+            sel_v = v;
+            sel_i = id;
+        }
+    }
+    const float raw_p = lane < 8 && isfinite(max_v) ? expf(sel_v - max_v) : 0.0f;
+    const float p = isfinite(raw_p) ? raw_p : 0.0f;
+    const float sum = warp_reduce_sum(p);
+    if (lane < 8) {
+        irow[lane] = sel_i;
+        wrow[lane] = p * (sum > 0.0f && isfinite(sum) ? 1.0f / sum : 0.0f);
+    }
+}
+
+// The kernel above for cc 70-79, 8 tokens per launch. 256 x 2048 weights are few enough for plain f32, no emulated tensor-core
+// products. Every lane takes 8 columns of 4 experts for all tokens. Kept short on purpose: this kernel runs once per layer, its
+// code is always cold, and reading 3,448 instructions took longer than the work (docs/v100/TECHNICAL.md).
+__global__ void __launch_bounds__(256, 2)
+router_softmax_256_sm70_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+                               const __nv_bfloat16* __restrict__ extra_w, __nv_bfloat16* __restrict__ extra_out,
+                               float* __restrict__ ws_logits, uint32_t* __restrict__ cnt_rt, int32_t* __restrict__ idx,
+                               float* __restrict__ wts, const int32_t* __restrict__ active_rows_dev, int row0, int active_m) {
+    constexpr int k_row_u4 = 256, k_rows = 4, k_warps = 8, k_tok = 8;
+    __shared__ float sm[k_warps][k_tok][k_rows + 1];  // the extra row is the fifth
+    __shared__ uint32_t s_last;
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int e0 = static_cast<int>(blockIdx.x) * k_rows;
+    const int rows = e0 == 0 && extra_w != nullptr ? k_rows + 1 : k_rows;
+    const auto* const wu4 = reinterpret_cast<const uint4*>(w) + static_cast<std::size_t>(e0) * k_row_u4 + tid;
+    const auto* const xu4 = reinterpret_cast<const uint4*>(x) + tid;
+    // A pair of bf16 as two f32: the upper one is the word without its lower half.
+    const auto lo = [](uint32_t v) { return __uint_as_float(v << 16); };
+    const auto hi = [](uint32_t v) { return __uint_as_float(v & 0xFFFF0000u); };
+
+    const auto dot8 = [&](const uint4& a, const uint4& b) {
+        float d = lo(a.x) * lo(b.x);
+        d = fmaf(hi(a.x), hi(b.x), d);
+        d = fmaf(lo(a.y), lo(b.y), d);
+        d = fmaf(hi(a.y), hi(b.y), d);
+        d = fmaf(lo(a.z), lo(b.z), d);
+        d = fmaf(hi(a.z), hi(b.z), d);
+        d = fmaf(lo(a.w), lo(b.w), d);
+        return fmaf(hi(a.w), hi(b.w), d);
+    };
+
+    uint4 wv[k_rows], ev{};
+#pragma unroll
+    for (int e = 0; e < k_rows; ++e) wv[e] = __ldg(wu4 + e * k_row_u4);
+    if (rows > k_rows) ev = __ldg(reinterpret_cast<const uint4*>(extra_w) + tid);
+    uint4 xv = __ldg(xu4);
+#pragma unroll 1
+    for (int t = 0; t < active_m; ++t) {
+        uint4 xn{};
+        if (t + 1 < active_m) xn = __ldg(xu4 + (t + 1) * k_row_u4);
+        float v[k_rows];
+#pragma unroll
+        for (int e = 0; e < k_rows; ++e) v[e] = dot8(xv, wv[e]);
+        // Add up in halves: lanes with bit 1 set end up with experts 2 and 3, of those the odd lanes with the odd one.
+        const bool up2 = (lane & 2) != 0, up1 = (lane & 1) != 0;
+        float a = (up2 ? v[2] : v[0]) + __shfl_xor_sync(0xFFFFFFFFu, up2 ? v[0] : v[2], 2);
+        const float b = (up2 ? v[3] : v[1]) + __shfl_xor_sync(0xFFFFFFFFu, up2 ? v[1] : v[3], 2);
+        a = (up1 ? b : a) + __shfl_xor_sync(0xFFFFFFFFu, up1 ? a : b, 1);
+#pragma unroll
+        for (int o = 16; o > 2; o >>= 1) a += __shfl_xor_sync(0xFFFFFFFFu, a, o);
+        if (lane < k_rows) sm[warp][t][lane] = a;
+        if (rows > k_rows) {
+            const float d = warp_reduce_sum(dot8(xv, ev));
+            if (lane == 0) sm[warp][t][k_rows] = d;
+        }
+        xv = xn;
+    }
+    __syncthreads();
+
+    const int tok = tid >> 3, r = tid & 7;
+    if (tok < active_m && r < rows) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < k_warps; ++i) sum += sm[i][tok][r];
+        if (r < k_rows) __stcg(ws_logits + static_cast<std::size_t>(tok) * 256 + e0 + r, sum);
+        else extra_out[tok] = __float2bfloat16_rn(sum);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t ticket;
+        // Acquire-release: the last block sees every block's logits.
+        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;" : "=r"(ticket) : "l"(cnt_rt) : "memory");
+        s_last = (ticket & 63u) == 63u ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_last == 0u || warp >= active_m) return;
+
+    const int live_rows = active_rows_dev != nullptr ? pdl_load_gpu_relaxed_i32(active_rows_dev) - row0 : active_m;
+    int32_t* const my_idx = idx + static_cast<std::size_t>(warp) * 8;
+    float* const my_wts = wts + static_cast<std::size_t>(warp) * 8;
+    if (warp < live_rows) {
+        warp_softmax_top8_256_compact(ws_logits + static_cast<std::size_t>(warp) * 256, my_idx, my_wts);
+    } else if (lane < 8) {
+        my_idx[lane] = -1;
+        my_wts[lane] = 0.0f;
+    }
+}
+
 template <l2::Evict Evict>
 __global__ void __launch_bounds__(128)
 router_generic_logits_vec_wide_kernel(const __nv_bfloat16* __restrict__ x,
@@ -533,7 +667,17 @@ void launch_router_softmax_256_mma(const __nv_bfloat16* xp, const __nv_bfloat16*
                                    const __nv_bfloat16* ex_w, __nv_bfloat16* ex_o, float* ws_logits,
                                    uint32_t* cnt_rt, std::size_t cnt_bytes, int32_t* idx,
                                    float* wts, const int32_t* active_rows_dev, int active_m,
-                                   int sms, bool use_pdl, Stream stream) {
+                                   int cc, int sms, bool use_pdl, Stream stream) {
+    if (cc >= 70 && cc < 80 && active_m <= k_max_batch_decode_m) {
+        // 8 rows at a time: a row gets the same bits in any batch.
+        for (int r = 0; r < active_m; r += 8) {
+            const std::size_t at = static_cast<std::size_t>(r);
+            launch_dense(router_softmax_256_sm70_kernel, dim3(64u), 256, 0, 1, false, false, stream, xp + at * 2048, wp, ex_w,
+                         ex_o != nullptr ? ex_o + at : nullptr, ws_logits + at * 256, cnt_rt, idx + at * 8, wts + at * 8,
+                         active_rows_dev, r, std::min(8, active_m - r));
+        }
+        return;
+    }
     if constexpr (MBlocks == 1) {
         if (active_m <= k_max_decode_m) {
             if (sms > 128 && cnt_bytes >= 2u * sizeof(uint32_t)) {
@@ -848,12 +992,12 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
                     launch_router_softmax_256_mma<1, k_ev>(
                         xp, wp, ex_w, ex_o, ws_logits, args.workspace.counters,
                         args.workspace.counter_bytes, args.idx, args.wts, args.active_rows_dev,
-                        args.m, facts.sms, use_pdl, stream);
+                        args.m, facts.cc(), facts.sms, use_pdl, stream);
                 } else {
                     launch_router_softmax_256_mma<2, k_ev>(
                         xp, wp, ex_w, ex_o, ws_logits, args.workspace.counters,
                         args.workspace.counter_bytes, args.idx, args.wts, args.active_rows_dev,
-                        args.m, facts.sms, use_pdl, stream);
+                        args.m, facts.cc(), facts.sms, use_pdl, stream);
                 }
             });
             return;

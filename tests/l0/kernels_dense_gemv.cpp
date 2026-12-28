@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/convert.h"
 #include "core/perf.h"
+#include "kernels/blas/bf16_gemm_sm70.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "models/inkling2/arch.h"
@@ -878,6 +879,18 @@ bool test_q8_split_plane(const GpuContext& ctx, Rng& rng, int m, int rows, int k
     char what[96];
     std::snprintf(what, sizeof(what), "q8_0 split-plane M=%d [%d,%d]", m, rows, k);
     bool ok = true;
+    if (m > 1 && ctx.facts.cc_major == 7) {  // every token alone: the same bits
+        for (int t = 0; t < m; ++t) {
+            DeviceArray<uint16_t> alone(sz(1, rows));
+            dense::gemv_bf16(dx.get() + sz(t, k), 1, k, w.desc(), alone.get(), ctx.facts, ctx.paths, ctx.stream.get());
+            ctx.sync();
+            const auto a = bf16_download(alone);
+            if (!std::equal(a.begin(), a.end(), got.begin() + static_cast<std::ptrdiff_t>(sz(t, rows)))) {
+                std::printf("%s: token %d differs alone\n", what, t);
+                ok = false;
+            }
+        }
+    }
     if (got.size() >= 8) {
         ok &= check_dp4a_parity(what, got, ref);
     } else {
@@ -1676,13 +1689,17 @@ bool test_pack_bf16_to_q8_0(GpuContext& ctx, Rng& rng) {
 }
 
 bool test_w8a8_gemm(const GpuContext& ctx, Rng& rng) {
-    if (ctx.facts.cc_major < 8) return true;
+    if (ctx.facts.cc_major < 7) return true;
     struct Shape { int m, n, k, ldx, ldw, ldy, force_sms; };
     const Shape shapes[] = {
         {1, 1, 32, 32, 32, 1, 0},       {17, 13, 96, 112, 112, 19, 0},
         {65, 129, 160, 160, 160, 136, 0}, {128, 260, 256, 256, 256, 260, 4},
         {256, 128, 256, 256, 256, 128, 4}, {256, 256, 256, 256, 256, 256, 4},
         {137, 264, 320, 352, 336, 272, 4},
+        // k >= 512 and m * n >= 16384: on sm_70 these run on the f16 tensor cores, in both block shapes.
+        {128, 128, 512, 512, 512, 128, 0}, {137, 264, 544, 560, 576, 272, 0},
+        {300, 135, 1056, 1056, 1056, 135, 4}, {1030, 64, 2048, 2048, 2048, 64, 0},
+        {250, 100, 4128, 4128, 4128, 104, 0},
     };
     bool ok = true;
     for (const Shape& tc : shapes) {
@@ -2564,7 +2581,7 @@ bool test_mx_mma_m1_to_m63_and_mw2(const GpuContext& ctx, Rng& rng, bool fast_mo
             for (int m : ms) {
                 const bool fast_w = (fmt != F::bf16) && ((sc.cols % 256) == 0);
                 const bool expect_supported =
-                    (f.cc() >= 80) && (m <= dense::k_mx_mma_max_m) &&
+                    (f.cc() >= 70) && (m <= dense::k_mx_mma_max_m) &&
                     (fast_w || m <= dense::k_max_decode_m);
                 SEPPIA_TEST_EQ(dense::supports_mx_mma(w, m, f, p), expect_supported);
                 if (!expect_supported) continue;
@@ -2886,10 +2903,126 @@ bool test_mx_mma_packed_swiglu_mlp(const GpuContext& ctx, Rng& rng, bool fast_mo
 
 }  // namespace
 
-bool test_solo_m8_vs_batch_m20_bit_identity(const GpuContext& ctx, Rng& rng) {
+// Layers so large that the V100 gives every SM one run of tiles (kernels/dense/s8tc_sm70.cu): every format, one column share and
+// several, plain and gate + up. Right against f64, and a token has the same bits alone, in a batch and in any place of it.
+bool test_sm70_large_layers(const GpuContext& ctx, Rng& rng) {
     using F = weights::DenseFormat;
-    if (ctx.facts.cc_major < 8) return true;
-    constexpr int k_m8 = 8;
+    if (ctx.facts.cc_major >= 8) return true;
+    constexpr int k_m = 20;
+    const Stream s = ctx.stream.get();
+    bool ok = true;
+    struct Case { F fmt; int rows, cols, sms; bool pair; };
+    std::vector<Case> cases;
+    for (F f : {F::q8_0, F::q3_k, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs}) {
+        cases.push_back({f, 5120, 1024, 0, false});
+        cases.push_back({f, 5120, 1024, 0, true});
+    }
+    // Column shares; rows and shares that do not divide evenly; gate + up too large for the shared partial sums.
+    cases.insert(cases.end(), {{F::q5_k, 5120, 6144, 0, false}, {F::iq4_xs, 5120, 11008, 0, false}, {F::q4_k, 5136, 5376, 71, false},
+                               {F::q8_0, 6144, 1280, 71, true}, {F::q6_k, 5120, 5120, 0, false}, {F::q8_0, 17408, 512, 128, true}});
+    for (const Case& c : cases) {
+        gpu::Facts facts = ctx.facts;
+        if (c.sms > 0) facts.sms = c.sms;
+        const DenseMat raw = make_dense(rng, c.rows, c.cols, c.fmt, 0.04), raw_up = make_dense(rng, c.pair ? c.rows : 16, c.cols, c.fmt, 0.04);
+        DeviceArray<uint8_t> t0, t1;
+        const weights::Dense w = repack_s8tc(ctx, raw, t0), up = repack_s8tc(ctx, raw_up, t1);
+        const std::vector<float> x = randn_bf16(rng, sz(k_m, c.cols), 0.25);
+        DeviceArray<uint16_t> dx(to_bf16(x));
+        const auto run = [&](int first, int m) {
+            DeviceArray<uint16_t> y(sz(m, c.rows));
+            const uint16_t* const in = dx.get() + sz(first, c.cols);
+            dense::prepare_q8_1(in, m, c.cols, false, s, 0);
+            if (c.pair) SEPPIA_TEST_CHECK(!dense::gemv_swiglu_bf16_prepared(in, m, c.cols, w, up, y.get(), facts, ctx.paths, s, 0, -1));
+            else dense::gemv_bf16_prepared(in, m, c.cols, w, y.get(), facts, ctx.paths, s, 0);
+            ctx.sync();
+            return y.download();
+        };
+        const auto all = run(0, k_m);
+        const auto fn = weights::name_of(c.fmt);
+        for (const auto& [first, m] : {std::pair{0, 1}, {0, 8}, {5, 3}, {19, 1}}) {
+            const auto part = run(first, m);
+            int differ = 0;
+            for (std::size_t i = 0; i < part.size(); ++i) differ += part[i] != all[sz(first, c.rows) + i];
+            if (differ != 0) std::printf("FAIL sm70 large %.*s [%d,%d] pair=%d tokens %d+%d: %d values differ\n", static_cast<int>(fn.size()),
+                                         fn.data(), c.rows, c.cols, c.pair, first, m, differ);
+            ok &= differ == 0;
+        }
+        if (!c.pair) {  // activations of the caller's own: the same bits
+            DeviceArray<uint8_t> room(dense::q8_1_scratch_bytes(8, c.cols));
+            const dense::Q8Scratch own = dense::bind_q8_1_scratch(room.get(), room.bytes(), 8, c.cols), shared = dense::q8_1_scratch();
+            DeviceArray<uint16_t> y(sz(8, c.rows));
+            dense::prepare_q8_1(dx.get(), 8, c.cols, false, s, 0);
+            CUDA_CHECK(cudaMemcpyAsync(own.qs, shared.qs, sz(8, c.cols), cudaMemcpyDeviceToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(own.ds, shared.ds, sz(8, c.cols / 32) * 2 * sizeof(float), cudaMemcpyDeviceToDevice, s));
+            dense::gemv_bf16_prepared(dx.get(), 8, c.cols, w, y.get(), own, facts, ctx.paths, s);
+            ctx.sync();
+            const auto part = y.download();
+            const bool same = std::equal(part.begin(), part.end(), all.begin());
+            if (!same) std::printf("FAIL sm70 large %.*s [%d,%d]: other bits with own scratch\n", static_cast<int>(fn.size()), fn.data(), c.rows, c.cols);
+            ok &= same;
+        }
+        const std::vector<float> x2(x.begin() + static_cast<std::ptrdiff_t>(sz(7, c.cols)), x.begin() + static_cast<std::ptrdiff_t>(sz(9, c.cols)));
+        std::vector<double> ref = matvec_ref(raw, x2, 2);
+        if (c.pair) {
+            const auto u = matvec_ref(raw_up, x2, 2);
+            for (std::size_t i = 0; i < ref.size(); ++i) ref[i] = silu_f64(ref[i]) * u[i];
+        }
+        std::vector<float> got(ref.size());
+        for (std::size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(all[sz(7, c.rows) + i]);
+        char tag[96];
+        std::snprintf(tag, sizeof(tag), "sm70 large %.*s [%d,%d] pair=%d", static_cast<int>(fn.size()), fn.data(), c.rows, c.cols, c.pair);
+        ok &= check_rel_l2(tag, got, ref, 1.2e-2);
+    }
+    return ok;
+}
+
+// Small bf16 matrices: a token gets the same bits alone, in a small batch and in one of 20.
+bool test_bf16_small_solo_vs_batch(const GpuContext& ctx, Rng& rng) {
+    if (ctx.facts.cc_major != 7) return true;
+    constexpr int k_m = 20;
+    bool ok = true;
+    for (const auto& [rows, cols] : std::initializer_list<std::pair<int, int>>{{8, 10240}, {48, 2560}, {128, 2560}, {328, 10240}}) {
+        DeviceArray<uint16_t> d_x(to_bf16(randn_bf16(rng, sz(k_m, cols), 0.25)));
+        const DenseMat w = make_dense(rng, rows, cols, weights::DenseFormat::bf16, 0.04);
+        DeviceArray<uint16_t> d_all(sz(k_m, rows)), d_one(sz(k_m, rows));
+        dense::gemv_bf16_wide(d_x.get(), k_m, cols, w.desc(), d_all.get(), ctx.facts, ctx.paths, ctx.stream.get());
+        ctx.sync();
+        const auto all = d_all.download();
+        {
+            std::vector<int32_t> map(sz(rows));
+            for (int r = 0; r < rows; ++r) map[sz(r)] = rows - 1 - r;
+            DeviceArray<int32_t> d_map(map);
+            weights::Dense picked = w.desc();
+            picked.row_map = d_map.get();
+            dense::gemv_bf16(d_x.get(), 3, cols, picked, d_one.get(), ctx.facts, ctx.paths, ctx.stream.get());
+            ctx.sync();
+            const auto got = d_one.download();
+            int mm = 0;
+            for (int t = 0; t < 3; ++t) {
+                for (int r = 0; r < rows; ++r) mm += got[sz(t, rows) + sz(r)] != all[sz(t, rows) + sz(rows - 1 - r)];
+            }
+            std::printf("%s row map bf16[%d,%d]: mismatches=%d\n", mm == 0 ? "PASS" : "FAIL", rows, cols, mm);
+            ok &= (mm == 0);
+        }
+        for (int m : {1, 3, 8}) {
+            for (int t = 0; t < k_m; t += m) {
+                dense::gemv_bf16(d_x.get() + sz(t, cols), std::min(m, k_m - t), cols, w.desc(), d_one.get() + sz(t, rows),
+                                 ctx.facts, ctx.paths, ctx.stream.get());
+            }
+            ctx.sync();
+            const auto one = d_one.download();
+            int mm = 0;
+            for (std::size_t i = 0; i < all.size(); ++i) mm += (all[i] != one[i]);
+            std::printf("%s bit_id M%d==M20 bf16[%d,%d]: mismatches=%d\n", mm == 0 ? "PASS" : "FAIL", m, rows, cols, mm);
+            ok &= (mm == 0);
+        }
+    }
+    return ok;
+}
+
+bool test_solo_vs_batch_m20_bit_identity(const GpuContext& ctx, Rng& rng, const int k_m8) {
+    using F = weights::DenseFormat;
+    if (ctx.facts.cc_major < 7) return true;
     constexpr int k_m20 = 20;
     const Stream s = ctx.stream.get();
     bool ok = true;
@@ -2898,8 +3031,7 @@ bool test_solo_m8_vs_batch_m20_bit_identity(const GpuContext& ctx, Rng& rng) {
         gpu::Facts facts = ctx.facts;
         facts.sms = test_sms;
 
-        {
-            const int rows = 2048, cols = 4096;
+        for (const auto& [rows, cols] : std::initializer_list<std::pair<int, int>>{{2048, 4096}, {320, 10240}}) {
             DeviceArray<uint16_t> d_x(to_bf16(randn_bf16(rng, sz(k_m20, cols), 0.25)));
             const DenseMat raw = make_dense(rng, rows, cols, F::q8_0, 0.04);
             DeviceArray<uint8_t> d_wt(1);
@@ -2913,8 +3045,8 @@ bool test_solo_m8_vs_batch_m20_bit_identity(const GpuContext& ctx, Rng& rng) {
             const auto y8 = d_y8.download(), y20 = d_y20.download();
             int mm = 0;
             for (std::size_t i = 0; i < y8.size(); ++i) mm += (y8[i] != y20[i]);
-            std::printf("%s bit_id M8==M20 sms=%d o_proj[2048,4096] q8_0: mismatches=%d\n",
-                        mm == 0 ? "PASS" : "FAIL", test_sms, mm);
+            std::printf("%s bit_id M%d==M20 sms=%d plain[%d,%d] q8_0: mismatches=%d\n",
+                        mm == 0 ? "PASS" : "FAIL", k_m8, test_sms, rows, cols, mm);
             ok &= (mm == 0);
         }
 
@@ -2938,8 +3070,8 @@ bool test_solo_m8_vs_batch_m20_bit_identity(const GpuContext& ctx, Rng& rng) {
             int mm = 0;
             for (std::size_t i = 0; i < s8.size(); ++i) mm += (s8[i] != s20[i]);
             for (std::size_t i = 0; i < t8.size(); ++i) mm += (t8[i] != t20[i]);
-            std::printf("%s bit_id M8==M20 sms=%d hc_down[260,8192] q8_0: mismatches=%d\n",
-                        mm == 0 ? "PASS" : "FAIL", test_sms, mm);
+            std::printf("%s bit_id M%d==M20 sms=%d hc_down[260,8192] q8_0: mismatches=%d\n",
+                        mm == 0 ? "PASS" : "FAIL", k_m8, test_sms, mm);
             ok &= (mm == 0);
 
             const int gd = 2048;
@@ -2958,8 +3090,8 @@ bool test_solo_m8_vs_batch_m20_bit_identity(const GpuContext& ctx, Rng& rng) {
             const auto m8 = d_m8.download(), m20 = d_m20.download();
             int mm_up = 0;
             for (std::size_t i = 0; i < m8.size(); ++i) mm_up += (m8[i] != m20[i]);
-            std::printf("%s bit_id M8==M20 sms=%d hc_up[8192,256] q6_k: mismatches=%d\n",
-                        mm_up == 0 ? "PASS" : "FAIL", test_sms, mm_up);
+            std::printf("%s bit_id M%d==M20 sms=%d hc_up[8192,256] q6_k: mismatches=%d\n",
+                        mm_up == 0 ? "PASS" : "FAIL", k_m8, test_sms, mm_up);
             ok &= (mm_up == 0);
         }
 
@@ -2983,8 +3115,8 @@ bool test_solo_m8_vs_batch_m20_bit_identity(const GpuContext& ctx, Rng& rng) {
             const auto y8 = d_y8.download(), y20 = d_y20.download();
             int mm = 0;
             for (std::size_t i = 0; i < y8.size(); ++i) mm += (y8[i] != y20[i]);
-            std::printf("%s bit_id M8==M20 sms=%d swiglu[512,2048] q8_0: mismatches=%d\n",
-                        mm == 0 ? "PASS" : "FAIL", test_sms, mm);
+            std::printf("%s bit_id M%d==M20 sms=%d swiglu[512,2048] q8_0: mismatches=%d\n",
+                        mm == 0 ? "PASS" : "FAIL", k_m8, test_sms, mm);
             ok &= (mm == 0);
         }
 
@@ -3027,12 +3159,77 @@ bool test_solo_m8_vs_batch_m20_bit_identity(const GpuContext& ctx, Rng& rng) {
             for (std::size_t i = 0; i < i8.size(); ++i) mm += (i8[i] != i20[i]);
             for (std::size_t i = 0; i < wt8.size(); ++i) mm += (wt8[i] != wt20[i]);
             for (std::size_t i = 0; i < eo8.size(); ++i) mm += (eo8[i] != eo20[i]);
-            std::printf("%s bit_id M8==M20 sms=%d router_256+extra: mismatches=%d\n",
-                        mm == 0 ? "PASS" : "FAIL", test_sms, mm);
+            std::printf("%s bit_id M%d==M20 sms=%d router_256+extra: mismatches=%d\n",
+                        mm == 0 ? "PASS" : "FAIL", k_m8, test_sms, mm);
+            ok &= (mm == 0);
+        }
+
+        {
+            const int rows = 4096, cols = 2048;
+            DeviceArray<uint16_t> d_x(to_bf16(randn_bf16(rng, sz(k_m20, cols), 0.25)));
+            const DenseMat raw = make_dense(rng, rows, cols, F::q6_k, 0.04);
+            DeviceArray<uint8_t> d_wt(1);
+            const weights::Dense wt = repack_s8tc(ctx, raw, d_wt);
+            DeviceArray<int32_t> d_i8(k_m8), d_i20(k_m20);
+            DeviceArray<float> d_v8(k_m8), d_v20(k_m20);
+            const std::size_t bytes = dense::s8tc_q6k_topk_scratch_bytes(k_m20, cols, rows, 1);
+            DeviceArray<uint8_t> d_ws(bytes);
+            dense::s8tc_q6k_topk(d_x.get(), k_m8, wt, rows, 1, d_i8.get(), d_v8.get(), d_ws.get(), bytes, facts, ctx.paths, s);
+            dense::s8tc_q6k_topk(d_x.get(), k_m20, wt, rows, 1, d_i20.get(), d_v20.get(), d_ws.get(), bytes, facts, ctx.paths, s);
+            ctx.sync();
+            const auto i8 = d_i8.download(), i20 = d_i20.download();
+            const auto v8 = d_v8.download(), v20 = d_v20.download();
+            int mm = 0;
+            for (std::size_t i = 0; i < i8.size(); ++i) mm += (i8[i] != i20[i]) + (v8[i] != v20[i]);
+            std::printf("%s bit_id M%d==M20 sms=%d head[4096,2048] q6_k: mismatches=%d\n", mm == 0 ? "PASS" : "FAIL", k_m8, test_sms, mm);
             ok &= (mm == 0);
         }
     }
     return ok;
+}
+
+// Output head of 5,120 columns on the V100: the best token, the best eight and all sums come from three kernels and must agree, and a
+// token has the same ones alone and in a batch.
+bool test_sm70_wide_head(const GpuContext& ctx, Rng& rng) {
+    using F = weights::DenseFormat;
+    if (ctx.facts.cc_major >= 8) return true;
+    const Stream s = ctx.stream.get();
+    constexpr int k_m = 20, k_cols = 5120, k_top = 8;
+    const int rows = 512 * ctx.facts.sms + 16;
+    const DenseMat raw = make_dense(rng, rows, k_cols, F::q6_k, 0.04);
+    DeviceArray<uint8_t> tiles;
+    const weights::Dense w = repack_s8tc(ctx, raw, tiles);
+    DeviceArray<uint16_t> dx(to_bf16(randn_bf16(rng, sz(k_m, k_cols), 0.25))), d_all(sz(k_m, rows));
+    dense::prepare_q8_1(dx.get(), k_m, k_cols, false, s, 0);
+    dense::gemv_bf16_prepared(dx.get(), k_m, k_cols, w, d_all.get(), ctx.facts, ctx.paths, s, 0);
+    ctx.sync();
+    const auto all = d_all.download();
+    int differ = 0;
+    for (const int top : {1, k_top}) {
+        const std::size_t bytes = dense::s8tc_q6k_topk_scratch_bytes(k_m, k_cols, rows, top);
+        DeviceArray<uint8_t> ws(bytes);
+        for (const auto& [first, m] : {std::pair{0, 1}, {3, 2}, {1, 4}, {5, 8}, {0, k_m}}) {
+            DeviceArray<int32_t> ids(sz(m, top));
+            DeviceArray<float> vals(sz(m, top));
+            dense::s8tc_q6k_topk(dx.get() + sz(first, k_cols), m, w, rows, top, ids.get(), vals.get(), ws.get(), bytes, ctx.facts, ctx.paths, s);
+            ctx.sync();
+            const auto id = ids.download();
+            const auto val = vals.download();
+            for (int t = 0; t < m; ++t) {
+                std::vector<std::pair<float, int>> want(sz(rows));
+                for (int r = 0; r < rows; ++r) want[sz(r)] = {-bf16_to_f32(all[sz(first + t, rows) + sz(r)]), r};
+                std::partial_sort(want.begin(), want.begin() + top, want.end());
+                for (int k = 0; k < top; ++k) {
+                    // One token: rounded or not is up to the kernel for the best one, so only the rounded value is compared.
+                    differ += f32_to_bf16(val[sz(t, top) + sz(k)]) != f32_to_bf16(-want[sz(k)].first);
+                    if (top > 1) differ += id[sz(t, top) + sz(k)] != want[sz(k)].second;
+                    else differ += all[sz(first + t, rows) + sz(id[sz(t)])] != f32_to_bf16(-want[0].first);
+                }
+            }
+        }
+    }
+    std::printf("%s sm70 wide head [%d,%d]: best, best %d and all sums, %d differences\n", differ == 0 ? "PASS" : "FAIL", rows, k_cols, k_top, differ);
+    return differ == 0;
 }
 
 void run_mx_decode_bench(const GpuContext& ctx) {
@@ -3435,6 +3632,31 @@ bool test_s8tc_tiled_and_runtime_k_gemv(const GpuContext& ctx, Rng& rng) {
         }
     }
 
+    // Several matrices read one 8-bit input: none may spoil it for the next, whatever its format.
+    {
+        const int rows = 272, cols = 512, m = 1;
+        const std::vector<float> x = randn_bf16(rng, sz(m, cols), 0.5), other = randn_bf16(rng, sz(m, cols), 5.0);
+        DeviceArray<uint16_t> dx(to_bf16(x)), d_other(to_bf16(other)), y(sz(m, rows)), y_after(sz(m, rows));
+        DeviceArray<uint8_t> tiles_next;
+        const weights::Dense next = repack_s8tc(ctx, make_dense(rng, rows, cols, F::q5_k, 0.04), tiles_next);
+        for (F fmt : {F::q4_0, F::q5_0, F::q8_0, F::q3_k, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs, F::iq3_s}) {
+            DeviceArray<uint8_t> tiles;
+            const weights::Dense w = repack_s8tc(ctx, make_dense(rng, rows, cols, fmt, 0.04), tiles);
+            dense::gemv_bf16(dx.get(), m, cols, next, y.get(), ctx.facts, ctx.paths, s);
+            dense::prepare_q8_1(d_other.get(), m, cols, true, s);  // old sums that must not be read
+            dense::prepare_q8_1(dx.get(), m, cols, true, s);
+            DeviceArray<uint16_t> y_w(sz(m, rows));
+            dense::gemv_bf16_prepared(dx.get(), m, cols, w, y_w.get(), ctx.facts, ctx.paths, s);
+            dense::gemv_bf16_prepared(dx.get(), m, cols, next, y_after.get(), ctx.facts, ctx.paths, s);
+            ctx.sync();
+            if (!dense::can_prepare_q8_1(w, m) || y.download() != y_after.download()) {
+                const auto fn = weights::name_of(fmt);
+                std::fprintf(stderr, "FAIL shared 8-bit input after %.*s\n", static_cast<int>(fn.size()), fn.data());
+                ok = false;
+            }
+        }
+    }
+
     for (F fmt : {F::q4_k, F::q8_0}) {
         const auto fn = weights::name_of(fmt);
         for (int rows : {16, 48, 256, 272, 304, 1024}) {
@@ -3684,6 +3906,69 @@ void run_s8tc_tiled_and_runtime_k_bench(const GpuContext& ctx) {
     }
 }
 
+// Eight groups of rows that each read their own piece of the input (DeepSeek's attention output), and an f32 product of
+// bf16 rows (its router): against f64, and a token has the same bits alone and in a batch.
+bool test_grouped_and_rows_f32(const GpuContext& ctx, Rng& rng) {
+    const Stream s = ctx.stream.get();
+    bool ok = true;
+    for (const auto [rows, cols] : {std::pair{8192, 4096}, std::pair{256, 512}}) {
+        constexpr int k_groups = 8, k_m = 8;
+        const DenseMat w = make_dense(rng, rows, cols, weights::DenseFormat::q8_0, 0.04);
+        const auto x = randn_bf16(rng, sz(k_m * k_groups, cols), 0.25);
+        DeviceArray<uint16_t> d_x(to_bf16(x)), d_y(sz(k_m, rows)), d_one(sz(k_m, rows));
+        ok &= dense::supports_grouped_gemv(w.desc(), k_m, k_groups) && !dense::supports_grouped_gemv(w.desc(), 1, 4);
+        dense::grouped_gemv_bf16(d_x.get(), k_m, k_groups, w.desc(), d_y.get(), ctx.facts, ctx.paths, s);
+        for (int m = 0; m < k_m; ++m) {
+            dense::grouped_gemv_bf16(d_x.get() + sz(m * k_groups, cols), 1, k_groups, w.desc(), d_one.get() + sz(m, rows),
+                                     ctx.facts, ctx.paths, s);
+        }
+        ctx.sync();
+        const auto y = d_y.download(), one = d_one.download();
+        // The input is rounded to 8 bits per 32 values, as in every other Q8_0 kernel here: compare with that error.
+        double err = 0.0, ref2 = 0.0;
+        for (int m = 0; m < k_m; m += 7) {
+            for (int r = 0; r < rows; r += 13) {
+                const double v = w.dot(r, &x[sz(m * k_groups + r / (rows / k_groups), cols)]);
+                const double d = bf16_to_f32(y[sz(m, rows) + sz(r)]) - v;
+                err += d * d;
+                ref2 += v * v;
+            }
+        }
+        const double rel = std::sqrt(err / ref2);
+        std::printf("%s grouped q8_0 [%d,%d] rel %.2e, same bits alone %d\n", rel < 1e-2 && y == one ? "PASS" : "FAIL", rows,
+                    cols, rel, y == one);
+        ok &= rel < 1e-2 && y == one;
+    }
+    for (const auto [rows, cols] : {std::pair{384, 5120}, std::pair{13, 264}}) {
+        constexpr int k_m = 40;
+        const auto x = randn_bf16(rng, sz(k_m, cols), 0.25), w = randn_bf16(rng, sz(rows, cols), 0.04);
+        DeviceArray<uint16_t> d_x(to_bf16(x)), d_w(to_bf16(w));
+        DeviceArray<float> d_y(sz(k_m, rows)), d_one(sz(k_m, rows));
+        kernels::blas::bf16_rows_f32(d_x.get(), k_m, d_w.get(), rows, cols, d_y.get(), s);
+        for (int m = 0; m < k_m; ++m) {
+            kernels::blas::bf16_rows_f32(d_x.get() + sz(m, cols), 1, d_w.get(), rows, cols, d_one.get() + sz(m, rows), s);
+        }
+        ctx.sync();
+        const auto y = d_y.download(), one = d_one.download();
+        double worst = 0.0;
+        for (int m = 0; m < k_m; ++m) {
+            for (int r = 0; r < rows; ++r) {
+                double v = 0.0, size = 0.0;
+                for (int c = 0; c < cols; ++c) {
+                    const double p = static_cast<double>(x[sz(m, cols) + sz(c)]) * w[sz(r, cols) + sz(c)];
+                    v += p;
+                    size += std::abs(p);
+                }
+                worst = std::max(worst, std::abs(y[sz(m, rows) + sz(r)] - v) / size);
+            }
+        }
+        std::printf("%s bf16_rows_f32 [%d,%d] worst %.2e, same bits alone %d\n", worst < 1e-6 && y == one ? "PASS" : "FAIL",
+                    rows, cols, worst, y == one);
+        ok &= worst < 1e-6 && y == one;
+    }
+    return ok;
+}
+
 int main(int argc, char** argv) {
     bool fast_mode = false;
     for (int i = 1; i < argc; ++i) {
@@ -3706,6 +3991,11 @@ int main(int argc, char** argv) {
             run_s8tc_tiled_and_runtime_k_bench(ctx);
             return;
         }
+        if (env_enabled("SEPPIA_GROUPED_ONLY")) {
+            Rng rng_grouped(20261226);
+            SEPPIA_TEST_CHECK(test_grouped_and_rows_f32(ctx, rng_grouped));
+            return;
+        }
         if (env_enabled("SEPPIA_T6_ONLY")) {
             Rng rng_t6(20261206);
             SEPPIA_TEST_CHECK(test_s8tc_tiled_and_runtime_k_gemv(ctx, rng_t6));
@@ -3721,6 +4011,10 @@ int main(int argc, char** argv) {
 
         Rng rng(20261201);
         bool ok = true;
+        {
+            Rng rng_grouped(20261226);
+            ok &= test_grouped_and_rows_f32(ctx, rng_grouped);
+        }
 
         for (F fmt : {F::bf16, F::fp8, F::int8, F::int4, F::q4_k, F::q6_k, F::q8_0}) {
             ok &= test_proj(ctx, rng, 1, fmt, false, true);
@@ -3791,7 +4085,7 @@ int main(int argc, char** argv) {
 
         for (int m : {1, 8}) {
             for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{
-                     {256, 256}, {512, 2048}, {260, 8192}, {2048, 512}, {2048, 4096}, {1, 2048}}) {
+                     {256, 256}, {512, 2048}, {260, 8192}, {2048, 512}, {2048, 4096}, {1, 2048}, {5120, 1280}, {1280, 2304}, {320, 5120}, {320, 10240}}) {
                 ok &= test_q8_split_plane(ctx, rng, m, r, c);
             }
             ok &= test_gemv_bf16_prepared(ctx, rng, m, 2048);
@@ -3812,9 +4106,24 @@ int main(int argc, char** argv) {
             ok &= test_gemv_gated_mix(ctx, rng, m, 4, 2048, 256, F::q8_0, false, false, false, false);
         }
         for (int m : {1, 8}) {
+            // Q8_0 whose width is no multiple of 256 (hyper connections of rank 320, experts of 640): the plain
+            // kernel reads every column, the fused ones read chunks of 256 and must refuse.
+            for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{{10240, 320}, {2560, 640}}) {
+                Rng narrow_rng(20261227ULL ^ static_cast<uint64_t>(m * 4096 + c));
+                ok &= test_q8_split_plane(ctx, narrow_rng, m, r, c);
+                const DenseMat w = make_q8_split_dense(narrow_rng, r, c, 0.04);
+                const DenseMat w_silu = make_q8_split_dense(narrow_rng, 256 + 4, c, 0.04);
+                SEPPIA_TEST_CHECK(dense::can_prepare_q8_1(w.desc(), m));
+                SEPPIA_TEST_CHECK(!dense::can_gemv_gated_mix(w.desc(), m, 4, r / 4));
+                SEPPIA_TEST_CHECK(!dense::can_gemv_silu_q8(w_silu.desc(), m, 256, 4));
+            }
             ok &= test_gemv_bf16_prepared(ctx, rng, m, 256);
             ok &= test_gemv_any(ctx, rng, m, 256, 10240, F::int8, true, 0.02, 0.5, 1.0 / 32.0);
             ok &= test_gemv_any(ctx, rng, m, 256, 10240, F::bf16, true, 0.02, 0.5, 1.0 / 64.0);
+            for (const auto& [r, c] : std::initializer_list<std::pair<int, int>>{{8, 10240}, {48, 2560}, {125, 2560}}) {
+                Rng small_rng(20261228ULL ^ static_cast<uint64_t>(m * 65536 + r));
+                ok &= test_gemv_any(ctx, small_rng, m, r, c, F::bf16, true, 0.02, 0.5, 1.0 / 64.0);
+            }
         }
 
         ok &= test_s8tc_16x32(ctx, rng);
@@ -3946,8 +4255,17 @@ int main(int argc, char** argv) {
             ok &= test_mix(ctx, batch32_rng, m, mix_cases[0]);
             ok &= test_mix(ctx, batch32_rng, m, mix_cases[2]);
         }
+        {
+            Rng small_rng(20261229ULL);
+            ok &= test_bf16_small_solo_vs_batch(ctx, small_rng);
+        }
         ok &= test_bf16_splitk_and_wide(ctx, batch32_rng);
-        ok &= test_solo_m8_vs_batch_m20_bit_identity(ctx, batch32_rng);
+        ok &= test_sm70_large_layers(ctx, batch32_rng);
+        ok &= test_sm70_wide_head(ctx, batch32_rng);
+        for (const int m : {1, 8}) {
+            if (m == 1 && ctx.facts.cc_major >= 8) continue;  // only promised on the V100
+            ok &= test_solo_vs_batch_m20_bit_identity(ctx, batch32_rng, m);
+        }
 
         {
             const int hc_groups = 4;
@@ -4560,7 +4878,7 @@ int main(int argc, char** argv) {
                 const DenseMat mat = make_dense(rng, rows, k, fmt, 0.2);
                 for (const int m : {1, 4}) {
                     const bool expect_supported =
-                        ctx.facts.cc() >= 80 && ctx.paths.dense_m1 != gpu::DenseM1Path::cuda_core;
+                        ctx.facts.cc() >= 70 && ctx.paths.dense_m1 != gpu::DenseM1Path::cuda_core;
                     SEPPIA_TEST_EQ(dense::supports_mx_mma(mat.desc(), m, ctx.facts, ctx.paths),
                                    expect_supported);
                     if (!expect_supported) continue;

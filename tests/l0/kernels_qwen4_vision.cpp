@@ -9,10 +9,13 @@
 #include "models/common/graph.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/qwen4/internal.h"
+#include "models/common/vision/attention_sm70.h"
 #include "models/common/vision/kernels.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/ple.h"
+#include "models/common/vision/probe.h"
 #include "models/common/vision/vit_merger.h"
+#include "core/gguf.h"
 #include <cstdlib>
 
 #include <cuda_bf16.h>
@@ -259,10 +262,10 @@ bool test_dequant_int4(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
-bool test_qkv_and_attention(const GpuContext& ctx, Rng& rng, int rows, int cols) {
+bool test_qkv_and_attention(const GpuContext& ctx, Rng& rng, int rows, int cols, bool tiles = false, double spread = 0.5) {
     const int seq_valid = 4 * rows * cols;
     const int seq_padded = ((seq_valid + 63) / 64) * 64;
-    const auto qkv = randn(rng, static_cast<std::size_t>(seq_padded) * 3 * vk::k_hidden, 0.5);
+    const auto qkv = randn(rng, static_cast<std::size_t>(seq_padded) * 3 * vk::k_hidden, spread);
     const auto bias = randn(rng, 3 * vk::k_hidden, 0.2);
     std::vector<float> inv_freq(vk::k_rope_freqs);
     for (int i = 0; i < vk::k_rope_freqs; ++i) {
@@ -280,15 +283,35 @@ bool test_qkv_and_attention(const GpuContext& ctx, Rng& rng, int rows, int cols)
     DeviceArray<uint16_t> d_out(
         std::vector<uint16_t>(static_cast<std::size_t>(seq_padded) * vk::k_hidden, 0xFFFFu));
 
-    vk::qkv_post(d_qkv.get(), d_bias.get(), nullptr, nullptr, d_inv.get(), rows, cols, 0,
-                 seq_padded, seq_padded, d_q.get(), d_k.get(), d_v.get(), ctx.stream.get());
-    vk::flash_attention(d_q.get(), d_k.get(), d_v.get(), seq_valid, seq_padded, d_out.get(),
+    for (int first = 0, n = std::min(33, seq_padded); first < seq_padded; first += n, n = seq_padded - first) {  // in two calls, like a large picture
+        vk::qkv_post(d_qkv.get() + static_cast<std::size_t>(first) * 3 * vk::k_hidden, d_bias.get(), nullptr, nullptr, d_inv.get(), rows, cols, first,
+                     n, seq_padded, d_q.get(), d_k.get(), d_v.get(), ctx.stream.get(), tiles);
+    }
+    (tiles ? vk::attention_f16_tiles : vk::flash_attention)(d_q.get(), d_k.get(), d_v.get(), seq_valid, seq_padded, d_out.get(),
                         ctx.stream.get());
     ctx.sync();
 
-    const auto got_q = d_q.download();
-    const auto got_k = d_k.download();
-    const auto got_v = d_v.download();
+    // Tiles are put back in the order of the bf16 matrices, as the exact values the attention got.
+    const auto plain = [&](const std::vector<uint16_t>& got, bool is_v) {
+        std::vector<float> out(got.size(), 0.0f);
+        if (!tiles) {
+            for (std::size_t i = 0; i < got.size(); ++i) out[i] = bf16_to_f32(got[i]);
+            return out;
+        }
+        for (int h = 0; h < vk::k_heads; ++h) {
+            const std::size_t base = static_cast<std::size_t>(h) * seq_padded;
+            for (int t = 0; t < seq_padded; ++t) {
+                for (int d = 0; d < vk::k_head_dim; ++d) {
+                    out[(base + t) * vk::k_head_dim_pad + d] =
+                        f16_to_f32(got[base * vk::k_head_dim + models::vision::f16_tile_index<vk::k_head_dim>(t, d, is_v)]);
+                }
+            }
+        }
+        return out;
+    };
+    const auto got_q = plain(d_q.download(), false);
+    const auto got_k = plain(d_k.download(), false);
+    const auto got_v = plain(d_v.download(), true);
     const auto got_out = d_out.download();
 
     const int half_d = vk::k_head_dim / 2;
@@ -327,7 +350,7 @@ bool test_qkv_and_attention(const GpuContext& ctx, Rng& rng, int rows, int cols)
 
     double q_err = 0.0;
     for (std::size_t i = 0; i < qkv_elems; ++i) {
-        q_err = std::max(q_err, std::fabs(bf16_to_f32(got_q[i]) - ref_q[i]));
+        q_err = std::max(q_err, std::fabs(got_q[i] - ref_q[i]));
     }
 
     const double scale = 1.0 / std::sqrt(static_cast<double>(vk::k_head_dim));
@@ -343,8 +366,8 @@ bool test_qkv_and_attention(const GpuContext& ctx, Rng& rng, int rows, int cols)
                         (static_cast<std::size_t>(h) * seq_padded + qi) * vk::k_head_dim_pad + d;
                     const std::size_t ko =
                         (static_cast<std::size_t>(h) * seq_padded + ki) * vk::k_head_dim_pad + d;
-                    dot += static_cast<double>(bf16_to_f32(got_q[qo])) *
-                           static_cast<double>(bf16_to_f32(got_k[ko]));
+                    dot += static_cast<double>(got_q[qo]) *
+                           static_cast<double>(got_k[ko]);
                 }
                 scores[ki] = dot * scale;
                 mx = std::max(mx, scores[ki]);
@@ -359,7 +382,7 @@ bool test_qkv_and_attention(const GpuContext& ctx, Rng& rng, int rows, int cols)
                 for (int ki = 0; ki < seq_valid; ++ki) {
                     const std::size_t vo =
                         (static_cast<std::size_t>(h) * seq_padded + ki) * vk::k_head_dim_pad + d;
-                    acc += (scores[ki] / sum) * static_cast<double>(bf16_to_f32(got_v[vo]));
+                    acc += (scores[ki] / sum) * static_cast<double>(got_v[vo]);
                 }
                 const float g = bf16_to_f32(
                     got_out[static_cast<std::size_t>(qi) * vk::k_hidden + h * vk::k_head_dim + d]);
@@ -367,9 +390,11 @@ bool test_qkv_and_attention(const GpuContext& ctx, Rng& rng, int rows, int cols)
             }
         }
     }
-    const bool ok = q_err < 1.5e-2 && fa_max_err < 1.5e-2;
-    std::printf("%s qkv+flash_attn seq=%d (pad=%d): q_err=%.4f fa_err=%.4f\n",
-                ok ? "PASS" : "FAIL", seq_valid, seq_padded, q_err, fa_max_err);
+    bool pad_zero = true;
+    for (std::size_t i = static_cast<std::size_t>(seq_valid) * vk::k_hidden; i < got_out.size(); ++i) pad_zero &= got_out[i] == 0;
+    const bool ok = q_err < 0.03 * spread && fa_max_err < 0.03 * spread && pad_zero;
+    std::printf("%s qkv+flash_attn%s seq=%d (pad=%d): q_err=%.4f fa_err=%.4f\n",
+                ok ? "PASS" : "FAIL", tiles ? " f16 tiles" : "", seq_valid, seq_padded, q_err, fa_max_err);
     return ok;
 }
 
@@ -563,8 +588,7 @@ bool test_imrope(const GpuContext& ctx, Rng& rng) {
 }
 
 bool test_hc_post_combine(const GpuContext& ctx, Rng& rng, int tokens, bool has_shared,
-                          bool block_is_f32, bool with_norm, bool emit_q8) {
-    constexpr int k_hidden = 2048;
+                          bool block_is_f32, bool with_norm, bool emit_q8, int k_hidden = 2048) {
     constexpr int k_hc = 4;
     constexpr float k_eps = 1e-6f;
     const std::size_t hc_elems = static_cast<std::size_t>(tokens) * k_hc * k_hidden;
@@ -1552,6 +1576,14 @@ int main(int argc, char** argv) {
         ok &= test_dequant_int4(ctx, rng);
         ok &= test_qkv_and_attention(ctx, rng, 4, 4);
         if (!fast) ok &= test_qkv_and_attention(ctx, rng, 3, 7);
+        if (ctx.facts.cc_major < 8) {
+            Rng own(7001ULL);  // so that the tests below keep their data
+            ok &= test_qkv_and_attention(ctx, own, 4, 4, true);
+            ok &= test_qkv_and_attention(ctx, own, 1, 1, true);
+            ok &= test_qkv_and_attention(ctx, own, 3, 7, true);
+            ok &= test_qkv_and_attention(ctx, own, 9, 17, true);  // an odd number of tiles
+            for (const bool tiles : {false, true}) ok &= test_qkv_and_attention(ctx, own, 9, 17, tiles, 3.0);  // few keys count
+        }
         ok &= test_w4a8_mlp_parity(ctx, rng);
         ok &= test_imrope(ctx, rng);
         if (const char* mmproj = std::getenv("SEPPIA_QWEN4_MMPROJ"); mmproj && *mmproj) {
@@ -1567,14 +1599,16 @@ int main(int argc, char** argv) {
                     rgb[off + 2] = static_cast<uint8_t>(((x ^ y) & 255));
                 }
             }
+            const int width = seppia::models::vision::mmproj_out_hidden_size(gguf::File(mmproj));
+            const auto cfg = seppia::models::vision::VitMergerConfig::standard_27l(width);
             const int n_tiles = (h / vk::k_tile_px) * (w / vk::k_tile_px);
-            const std::size_t elems = static_cast<std::size_t>(n_tiles) * vk::k_llm_hidden;
+            const std::size_t elems = static_cast<std::size_t>(n_tiles) * width;
             gpu::Paths paths{};
             std::vector<uint16_t> ref_bf16(elems);
-            auto run_fmt = [&](gpu::VisionFormat fmt, const char* label, bool is_ref) {
+            auto run_fmt = [&](gpu::VisionFormat fmt, const char* label, bool is_ref, bool resident = false) {
                 std::size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
                 CUDA_CHECK(cudaMemGetInfo(&free0, &tot0));
-                VisionEncoder enc(mmproj, ctx.facts, paths, fmt, ctx.stream.get());
+                VisionEncoder enc(mmproj, ctx.facts, paths, fmt, ctx.stream.get(), resident, cfg);
                 CUDA_CHECK(cudaMemGetInfo(&free1, &tot1));
                 const double idle_mib =
                     free0 > free1 ? static_cast<double>(free0 - free1) / (1024.0 * 1024.0) : 0.0;
@@ -1604,10 +1638,11 @@ int main(int argc, char** argv) {
                 const bool is_4bit =
                     (fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::nvfp4);
                 const double min_cos = is_4bit ? 0.93 : 0.96;
-                return after_mib <= 4.0 && (is_ref ? true : (cos > min_cos));
+                return (resident || after_mib <= 4.0) && (is_ref ? true : (cos > min_cos));
             };
             ok &= run_fmt(gpu::VisionFormat::bf16, "bf16", true);
             ok &= run_fmt(gpu::VisionFormat::int8, "int8", false);
+            ok &= run_fmt(gpu::VisionFormat::int8, "int8 resident", false, true);
             ok &= run_fmt(gpu::VisionFormat::fp8, "fp8", false);
             ok &= run_fmt(gpu::VisionFormat::mxfp8, "mxfp8", false);
             ok &= run_fmt(gpu::VisionFormat::nvfp4, "nvfp4", false);
@@ -1615,7 +1650,7 @@ int main(int argc, char** argv) {
             {
                 gpu::Facts no_fp8 = ctx.facts;
                 no_fp8.has_fp8 = false;
-                VisionEncoder enc(mmproj, no_fp8, paths, gpu::VisionFormat::int4, ctx.stream.get());
+                VisionEncoder enc(mmproj, no_fp8, paths, gpu::VisionFormat::int4, ctx.stream.get(), false, cfg);
                 auto buf = enc.encode(rgb.data(), h, w);
                 const double ms = enc.last_encode_ms();
                 std::vector<uint16_t> out(elems);
@@ -1630,6 +1665,12 @@ int main(int argc, char** argv) {
             ok &= test_hc_post_combine(ctx, rng, m, false, false, false, false);
             ok &= test_hc_post_combine(ctx, rng, m, true, true, true, true);
             ok &= test_hc_post_combine(ctx, rng, m, true, false, true, false);
+            if (ctx.facts.cc_major == 7) {
+                Rng wide_rng(20261227ULL + static_cast<uint64_t>(m));
+                ok &= test_hc_post_combine(ctx, wide_rng, m, false, false, true, true, 2560);
+                ok &= test_hc_post_combine(ctx, wide_rng, m, true, true, true, true, 2560);
+                ok &= test_hc_post_combine(ctx, wide_rng, m, true, true, false, false, 2560);
+            }
         }
         ok &= test_hc_pre_mix_and_scale_unpad(ctx, rng);
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::iq4_nl));

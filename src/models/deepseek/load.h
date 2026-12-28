@@ -6,6 +6,7 @@
 #include "kernels/moe/moe.h"
 #include "models/common/expert_tier.h"
 #include "models/common/model.h"
+#include "models/common/spill_moe.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/engram.h"
 #include "models/deepseek/engram_host.h"
@@ -27,6 +28,7 @@ struct LayerWeights {
     const float* hc_attn_bias = nullptr;
     const float* hc_attn_scale = nullptr;
     weights::Dense hc_ffn_fn{};
+    bool is_hc_fn_f32 = false;  // both matrices are f32, as in the file, instead of bf16
     const float* hc_ffn_bias = nullptr;
     const float* hc_ffn_scale = nullptr;
 
@@ -63,6 +65,7 @@ struct LayerWeights {
     bool experts_offloaded = false;
     bool experts_in_graph_cache = false;
     int expert_tier_index = -1;
+    int spill_index = -1;  // layer of LoadedWeights::spill_moe
     kernels::moe::cache::Table moe_cache{};
 
     bool has_engram = false;
@@ -81,6 +84,10 @@ struct LoadedWeights {
     std::vector<cuda::PinnedHost> host_pinned_bufs;
     std::unique_ptr<checkpoint::Bundle> backing_bundle;
     std::unique_ptr<ExpertTier> expert_tier;
+    bool are_experts_f16 = false;  // every block of the experts in RAM suits the f16 kernels
+    int drafter_spill_index = -1;  // first of the drafter's layers in spill_moe, -1: none
+    int drafter_spill_layers = 0;
+    std::unique_ptr<SpillMoe> spill_moe;  // experts that are not on the card are computed by the CPUs
     std::vector<std::vector<std::byte>> sleep_backup;
     std::vector<const void*> sleep_old_ptrs;
     bool sleeping = false;

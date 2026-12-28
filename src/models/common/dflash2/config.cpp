@@ -667,7 +667,9 @@ bool is_dflash2_checkpoint(const std::filesystem::path& path) {
         if (checkpoint::is_gguf_file(*resolved)) {
             const gguf::File gf(*resolved);
             const auto arch = gf.kv_string("general.architecture");
-            return arch.has_value() && *arch == "dflash";
+            // DeepSeek's DSpark drafter has the same architecture name, but another graph.
+            return arch.has_value() && *arch == "dflash" &&
+                   !gf.kv_bool("dflash.hyper_connection.single_pass").value_or(false);
         }
         const nlohmann::json j = nlohmann::json::parse(os::read_text(*resolved / "config.json"));
         if (j.contains("architectures") && j["architectures"].is_array()) {

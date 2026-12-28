@@ -1,4 +1,5 @@
 #include "kernels/dense/gemv_common.cuh"
+#include "kernels/dense/s8tc_sm70.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -87,8 +88,9 @@ quantize_x_q8_1_kernel(int cols, int nblocks, int32_t* __restrict__ q8_qs,
     const std::size_t out_idx = static_cast<std::size_t>(in) * total + idx;
     float d = 0.0f;
     float s = 0.0f;
-    quantize_x32_warp<NeedsSum>(x_base + static_cast<std::size_t>(m) * cols + b * 32,
-                                q8_qs + out_idx * 8, d, &s, lane);
+    std::size_t stride = static_cast<std::size_t>(cols);
+    if constexpr (requires { epi.x_stride(); }) stride = epi.x_stride();
+    quantize_x32_warp<NeedsSum>(x_base + m * stride + b * 32, q8_qs + out_idx * 8, d, &s, lane);
     if (lane == 0) q8_ds[out_idx] = make_float2(d, s);
 }
 
@@ -741,7 +743,8 @@ void launch_mma_q5q6_fmt(const weights::Dense& w, const Q8ScratchDev& q8, int sm
 template <int M, class Epi, bool Gather, l2::Evict Evict>
 bool try_launch_mma_q8_split(const weights::Dense& w, const Q8ScratchDev& q8, bool use_pdl,
                              cudaStream_t stream, Epi epi) {
-    if (w.scales == nullptr || (w.cols & 511) != 0 ||
+    // The V100 has no int8 tensor instruction: gemv_dp4a_kernel is faster there, and gives a token the same bits as alone.
+    if (is_sm70_device() || w.scales == nullptr || (w.cols & 511) != 0 ||
         (reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u) {
         return false;
     }
@@ -826,6 +829,10 @@ void launch_dp4a_gemv_evict(const weights::Dense& w, const Q8ScratchDev& q8, int
     }
     if constexpr (Epi::k_allow_splitk && !Gather) {
         const int nchunks = w.cols >> 8;
+        if (is_sm70_device() && w.format == weights::DenseFormat::q8_0 && w.scales != nullptr && nchunks >= 32 && nchunks % 8 == 0) {
+            launch_dp4a_gemv_wpr<M, 4, Epi, Evict>(w, q8, use_pdl, stream, epi);  // few long rows: more of them at once
+            return;
+        }
         const int target = (sms > 0 ? sms : 82) * 6;
         if (w.rows <= target && nchunks >= 8) {
             launch_dp4a_gemv_wpr<M, 8, Epi, Evict>(w, q8, use_pdl, stream, epi);
@@ -896,6 +903,25 @@ void launch_dp4a_gemv_prepared_m(const weights::Dense& w, const Q8ScratchDev& q8
 }
 
 }  // namespace
+
+bool supports_grouped_gemv(const weights::Dense& w, int m, int groups) noexcept {
+    using Epi = GroupedEpi<1>;
+    return groups == Epi::k_inputs && m >= 1 && m <= k_max_decode_m && w.format == weights::DenseFormat::q8_0 &&
+           w.layout == weights::DenseLayout::row_major && w.row_map == nullptr && dp4a_eligible(w) && w.rows % groups == 0 &&
+           groups * m * (w.cols >> 5) <= k_q8_max_inputs * k_q8_slot_blocks;
+}
+
+void grouped_gemv_bf16(const void* x_bf16, int m, int groups, const weights::Dense& w, void* out_bf16,
+                       const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+    SEPPIA_CHECK(x_bf16 && out_bf16 && supports_grouped_gemv(w, m, groups), "dense::grouped_gemv: unsupported");
+    const bool use_pdl = paths.pdl == gpu::PdlMode::on && facts.has_pdl;
+    dispatch_m(m, "dense: m must be in 1..8", [&](auto mc) {
+        constexpr int k_m = std::decay_t<decltype(mc)>::value;
+        const GroupedEpi<k_m> epi{static_cast<const __nv_bfloat16*>(x_bf16), w.cols, w.rows,
+                                  static_cast<uint16_t*>(out_bf16)};
+        launch_tile_format<k_m, GroupedEpi<k_m>, false>(w, facts.sms, use_pdl, false, stream, epi);
+    });
+}
 
 namespace detail {
 

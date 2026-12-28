@@ -450,6 +450,41 @@ void launch_spill_ring(const SpillRingArgs& args, Stream stream, bool enable_pdl
                           args, zero_opaque));
 }
 
+namespace {
+
+__global__ void __launch_bounds__(256) span_sum_kernel(const SpanSumArgs g) {
+    const int cols = 256 * 4, tiles = (g.hidden + cols - 1) / cols;
+    const int row = static_cast<int>(blockIdx.x) / tiles;
+    const int c = static_cast<int>(blockIdx.x) % tiles * cols + static_cast<int>(threadIdx.x) * 4;
+    if (c >= g.hidden) return;
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll 1
+    for (int k = 0; k < g.top_k; ++k) {
+        const int at = row * g.top_k + k, w = g.where[at];
+        if (w == k_span_none) continue;
+        const float* const from = w >= 0 ? g.card + static_cast<std::size_t>(w) * g.hidden : g.host + static_cast<std::size_t>(~w) * g.hidden;
+        const float4 v = *reinterpret_cast<const float4*>(from + c);
+        const float f = g.wts[at];
+        sum.x = fmaf(f, v.x, sum.x);
+        sum.y = fmaf(f, v.y, sum.y);
+        sum.z = fmaf(f, v.z, sum.z);
+        sum.w = fmaf(f, v.w, sum.w);
+    }
+    *reinterpret_cast<uint2*>(g.out_bf16 + static_cast<std::size_t>(row) * g.hidden + c) =
+        make_uint2(pack_bf16x2(sum.x, sum.y), pack_bf16x2(sum.z, sum.w));
+}
+
+}  // namespace
+
+void launch_span_sum(const SpanSumArgs& g, Stream stream) {
+    if (g.rows == 0) return;
+    SEPPIA_CHECK(g.rows > 0 && g.top_k > 0 && g.hidden > 0 && g.hidden % 4 == 0 && g.where != nullptr && g.wts != nullptr &&
+                     g.card != nullptr && g.host != nullptr && g.out_bf16 != nullptr,
+                 "moe::launch_span_sum: invalid arguments");
+    span_sum_kernel<<<static_cast<unsigned>(g.rows * math::ceil_div(g.hidden, 1024)), 256, 0, stream>>>(g);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void launch_spill_merge(const SpillMergeArgs& args, Stream stream, bool enable_pdl) {
     if (args.rows == 0) return;
     SEPPIA_CHECK(args.rows > 0 && args.rows <= k_max_ring_rows,

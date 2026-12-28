@@ -148,8 +148,11 @@ void Graph::launch(Stream stream) const {
         require_uncaptured(stream);
         const Resource target{ResourceKind::device, device_};
         memory_ledger().opaque([&] { sync_setup(stream); }, observe_memory,
-                               [&] { CUDA_CHECK(cudaGraphLaunch(exec_, stream)); }, target);
-        has_replayed_ = true;
+                               [&] {
+                                   CUDA_CHECK(cudaGraphLaunch(exec_, stream));
+                                   has_replayed_ = true;  // also if the budget check after the launch throws
+                               },
+                               target);
     }
     last_stream_ = stream;
 }
