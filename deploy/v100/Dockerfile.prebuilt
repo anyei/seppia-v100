@@ -1,0 +1,14 @@
+# seppia-v100 around an engine you built outside Docker or in a build container, instead of compiling it again.
+# docker build -f deploy/v100/Dockerfile.prebuilt -t seppia-v100 .   (top folder of the repository; takes build/sm70/seppia)
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS cuda
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libstdc++6 && rm -rf /var/lib/apt/lists/*
+COPY --from=cuda /usr/local/cuda/lib64/libcudart.so.12 /usr/local/cuda/lib64/libcublasLt.so.12 /usr/local/lib/
+RUN ldconfig
+COPY build/sm70/seppia /usr/local/bin/seppia
+COPY LICENSE THIRD_PARTY_NOTICES.txt /usr/share/doc/seppia-v100/
+LABEL org.opencontainers.image.licenses="BUSL-1.1"
+ARG COMMIT=unknown
+LABEL seppia.commit=$COMMIT
+EXPOSE 8003
+ENTRYPOINT ["/usr/local/bin/seppia", "serve"]

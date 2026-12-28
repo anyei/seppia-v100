@@ -1,0 +1,50 @@
+# nemochonk-nano on one Tesla V100 32 GB. Files to download, RAM needed and what each setting means: ../../docs/v100/MODELS.md
+# Run in this folder: docker compose -f compose.nemochonk-nano.yml up -d
+name: seppia-nemochonk-nano
+services:
+  seppia:
+    build:
+      context: ../..
+      dockerfile: deploy/v100/Dockerfile
+    image: seppia-v100:latest
+    restart: "no"
+    init: true
+    ports:
+      - "${PORT:-8003}:8003"
+    volumes:
+      - "${MODELS_DIR:-../../models}/NemoChonk-Nano-95B:/models/NemoChonk-Nano-95B:ro"
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+    cap_add:
+      - SYS_NICE
+    ulimits:
+      memlock: -1
+    command:
+      - "/models/NemoChonk-Nano-95B/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf"
+      - "--host=0.0.0.0"
+      - "--port=8003"
+      - "--device=0"
+      - "--ctx=131072"
+      - "--max-batch=1"
+      - "--drafter=mtp"
+      - "--drafter-path=/models/NemoChonk-Nano-95B/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+      - "--quant=kv=int8"
+      - "--vram-budget=auto"
+      - "--spill-mode=hybrid"
+      - "--prefill-chunk=8192"
+      - "--checkpoint-slots=4"
+      - "--kv-host-budget=16G"
+      - "--temperature=1.0"
+      - "--min-p=0.005"
+      - "--vision=dynamic"
+      - "--vision-path=/models/NemoChonk-Nano-95B/mmproj-F16.gguf"
+      - "--max-images=400"
+      - "--max-image-tokens=131072"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU:-0}"]
+              capabilities: [gpu]
+

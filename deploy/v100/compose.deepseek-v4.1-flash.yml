@@ -1,0 +1,44 @@
+# deepseek-v4.1-flash on one Tesla V100 32 GB. Files to download, RAM needed and what each setting means: ../../docs/v100/MODELS.md
+# Run in this folder: docker compose -f compose.deepseek-v4.1-flash.yml up -d
+name: seppia-deepseek-v41-flash
+services:
+  seppia:
+    build:
+      context: ../..
+      dockerfile: deploy/v100/Dockerfile
+    image: seppia-v100:latest
+    restart: "no"
+    init: true
+    ports:
+      - "${PORT:-8003}:8003"
+    volumes:
+      - "${MODELS_DIR:-../../models}/DeepSeek-V4.1-Flash-1214:/models/DeepSeek-V4.1-Flash-1214:ro"
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      SEPPIA_MIN_CONFIDENCE: "0.6"
+    cap_add:
+      - SYS_NICE
+    ulimits:
+      memlock: -1
+    command:
+      - "/models/DeepSeek-V4.1-Flash-1214/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"
+      - "--host=0.0.0.0"
+      - "--port=8003"
+      - "--device=0"
+      - "--ctx=262144"
+      - "--drafter=dspark"
+      - "--drafter-path=/models/DeepSeek-V4.1-Flash-1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+      - "--quant=kv=bf16"
+      - "--vram-budget=auto"
+      - "--spill-mode=hybrid"
+      - "--vision=dynamic"
+      - "--vision-path=/models/DeepSeek-V4.1-Flash-1214/mmproj-F16.gguf"
+      - "--max-images=400"
+      - "--max-image-tokens=262144"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU:-0}"]
+              capabilities: [gpu]

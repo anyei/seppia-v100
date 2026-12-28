@@ -1,0 +1,42 @@
+# qwen3.8-27b on one Tesla V100 32 GB. Files to download, RAM needed and what each setting means: ../../docs/v100/MODELS.md
+# Run in this folder: docker compose -f compose.qwen3.8-27b.yml up -d
+name: seppia-qwen38-27b
+services:
+  seppia:
+    build:
+      context: ../..
+      dockerfile: deploy/v100/Dockerfile
+    image: seppia-v100:latest
+    restart: "no"
+    init: true
+    ports:
+      - "${PORT:-8003}:8003"
+    volumes:
+      - "${MODELS_DIR:-../../models}/Qwen3.8-27B:/models/Qwen3.8-27B:ro"
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+    ulimits:
+      memlock: -1
+    command:
+      - "/models/Qwen3.8-27B/Qwen3.8-27B-UD-Q4_K_XL.gguf"
+      - "--host=0.0.0.0"
+      - "--port=8003"
+      - "--device=0"
+      - "--ctx=131072"
+      - "--max-batch=4"
+      - "--drafter=dflash2"
+      - "--drafter-path=/models/Qwen3.8-27B/Qwen3.8-27B-DFlash2-Q4_K_M.gguf"
+      - "--quant=kv=int8"
+      - "--quant=drafter=int8"
+      - "--quant=vision=int8"
+      - "--vision-path=/models/Qwen3.8-27B/vision/mmproj-F16.gguf"
+      - "--max-images=400"
+      - "--max-image-tokens=131072"
+      - "--vram-budget=auto"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU:-0}"]
+              capabilities: [gpu]

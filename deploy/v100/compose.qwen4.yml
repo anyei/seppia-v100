@@ -1,0 +1,40 @@
+# qwen4 on one Tesla V100 32 GB. Files to download, RAM needed and what each setting means: ../../docs/v100/MODELS.md
+# Run in this folder: docker compose -f compose.qwen4.yml up -d
+name: seppia-qwen4
+services:
+  seppia:
+    build:
+      context: ../..
+      dockerfile: deploy/v100/Dockerfile
+    image: seppia-v100:latest
+    restart: "no"
+    init: true
+    ports:
+      - "${PORT:-8003}:8003"
+    volumes:
+      - "${MODELS_DIR:-../../models}/Qwen4-35B-A3B:/models/Qwen4-35B-A3B:ro"
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+    ulimits:
+      memlock: -1
+    command:
+      - "/models/Qwen4-35B-A3B"
+      - "--host=0.0.0.0"
+      - "--port=8003"
+      - "--device=0"
+      - "--ctx=131072"
+      - "--max-batch=4"
+      - "--drafter=mtp"
+      - "--quant=kv=int8"
+      - "--quant=vision=int8"
+      - "--vision-path=/models/Qwen4-35B-A3B/vision/mmproj-BF16.gguf"
+      - "--vram-budget=auto"
+      - "--max-images=400"
+      - "--max-image-tokens=131072"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU:-0}"]
+              capabilities: [gpu]

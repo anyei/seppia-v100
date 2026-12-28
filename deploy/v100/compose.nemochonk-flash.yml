@@ -1,0 +1,70 @@
+# nemochonk-flash on one Tesla V100 32 GB. Files to download, RAM needed and what each setting means: ../../docs/v100/MODELS.md
+# Run in this folder: docker compose -f compose.nemochonk-flash.yml up -d
+name: seppia-nemochonk-flash
+services:
+  seppia:
+    build:
+      context: ../..
+      dockerfile: deploy/v100/Dockerfile
+    image: seppia-v100:latest
+    restart: "no"
+    init: true
+    ports:
+      - "${PORT:-8003}:8003"
+    volumes:
+      - "${MODELS_DIR:-../../models}/NemoChonk-Flash-422B:/models/NemoChonk-Flash-422B:ro"
+      - "flash-experts:/ram"
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      SEPPIA_MIN_CONFIDENCE: "0.3"
+      SEPPIA_KEEP_EXPERTS: /ram/flash
+    cap_add:
+      - SYS_NICE
+    ulimits:
+      memlock: -1
+    command:
+      - "/models/NemoChonk-Flash-422B/MXFP4_MOE/NemoChonk-Flash-422B-A24B-Preview-MXFP4_MOE-00001-of-00006.gguf"
+      - "--host=0.0.0.0"
+      - "--port=8003"
+      - "--device=0"
+      - "--ctx=131072"
+      - "--max-batch=1"
+      - "--drafter=mtp"
+      - "--draft-tokens=3"
+      - "--drafter-path=/models/NemoChonk-Flash-422B/mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf"
+      - "--quant=kv=int8"
+      - "--vram-budget=auto"
+      - "--spill-mode=hybrid"
+      - "--prefill-chunk=12288"
+      - "--checkpoint-slots=4"
+      - "--kv-host-budget=16G"
+      - "--temperature=1.0"
+      - "--min-p=0.005"
+      - "--vision=dynamic"
+      - "--vision-path=/models/NemoChonk-Flash-422B/mmproj-NemoChonk-Flash-422B-A24B-Preview-Q8_0.gguf"
+      - "--max-images=400"
+      - "--max-image-tokens=131072"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU:-0}"]
+              capabilities: [gpu]
+
+  # Holds the experts in RAM while the server is stopped: docker compose -f compose.nemochonk-flash.yml up -d keep-experts
+  keep-experts:
+    image: seppia-v100:latest
+    init: true
+    restart: unless-stopped
+    entrypoint: ["sleep", "infinity"]
+    volumes:
+      - "flash-experts:/ram"
+
+volumes:
+  flash-experts:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=230g,huge=always,uid=0,gid=0,mode=0755"
