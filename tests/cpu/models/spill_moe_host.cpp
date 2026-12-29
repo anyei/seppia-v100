@@ -2,6 +2,7 @@
 #include "core/os.h"
 #include "models/common/spill_moe.h"
 #include "models/common/spill/host.h"
+#include "models/common/spill/mxfp4_s16.h"
 #include "models/common/spill/quant_rows.h"
 #include "test_support.h"
 
@@ -1127,7 +1128,133 @@ void test_spill_decode_verify_wave_chunking() {
     }
 }
 
+// Reading ahead never changes a result: right, wrong, late, doubled and invalid guesses, groups of any size, with prompts' batches and
+// stops in between; after stop_reading_ahead nobody touches the experts.
+void test_read_ahead_changes_nothing() {
+    constexpr int hidden = 640, inter = 320, experts = 40, top_k = 6;
+    const std::size_t w13_bytes = 2u * inter * (hidden / 32 * 17), w2_bytes = static_cast<std::size_t>(hidden) * (inter / 32 * 17);
+    const os::CpuFeatures cpu = os::probe_cpu_features();
+    std::mt19937 rng(11);
+    std::vector<uint8_t> w13(w13_bytes * experts), w2(w2_bytes * experts);
+    for (auto* v : {&w13, &w2}) {
+        for (std::size_t i = 0; i < v->size(); ++i) (*v)[i] = static_cast<uint8_t>(i % 17 == 0 ? 120 + rng() % 6 : rng());
+    }
+    kernels::MoeShape sh{};
+    sh.hidden = hidden, sh.inter = inter, sh.experts = experts, sh.top_k = top_k, sh.act = kernels::MoeAct::swiglu, sh.swiglu_limit = 10.0f;
+    const std::vector<std::vector<int>> groups = {{}, {0, 0, 1, 1, 2, 2, 3, 3}, {0, 1, 2, 3, 4, 4, 5, 4}, {0, 0, 0, 0, 1, 2, 2, 2}};
+    for (const std::vector<int>& group : groups) {
+        ExpertPoolPlan plan = plan_split_expert_pool(std::vector<std::vector<int>>(2, std::vector<int>(4, 0)), std::vector<double>{0.4, 1.0}, 1);
+        plan.worker_cpu_sets.clear();
+        plan.worker_group = group;
+        ExpertPool pool(plan, hidden, inter, 8, top_k, cpu.has_avx2 && cpu.has_fma ? CpuMoeIsa::avx2 : CpuMoeIsa::scalar);
+        SEPPIA_TEST_CHECK(pool.can_read_ahead());
+        std::vector<float> x(8 * hidden), plain(8 * top_k * hidden), ahead(plain.size());
+        std::normal_distribution<float> nd;
+        for (int round = 0; round < 150; ++round) {
+            auto copy13 = std::make_unique<std::vector<uint8_t>>(w13);
+            auto copy2 = std::make_unique<std::vector<uint8_t>>(w2);
+            kernels::Expert ex{};
+            ex.w13 = copy13->data(), ex.w2 = copy2->data();
+            ex.w13_format = ex.w2_format = kernels::ExpertFormat::mxfp4;
+            ex.gate_up = kernels::GateUpLayout::split;
+            const int rows = 1 + static_cast<int>(rng() % 5);
+            std::vector<int32_t> ids(static_cast<std::size_t>(rows * top_k)), guess(20);
+            for (auto& e : ids) e = rng() % 3 == 0 ? -1 : static_cast<int32_t>(rng() % experts);
+            for (std::size_t i = 0; i < guess.size(); ++i) guess[i] = rng() % 2 != 0 ? ids[i % ids.size()] : static_cast<int32_t>(rng() % 60) - 10;
+            for (float& v : x) v = nd(rng);
+            const auto run = [&](std::vector<float>& out) {
+                std::ranges::fill(out, 0.0f);
+                pool.run_layer(ex, sh, w13_bytes, w2_bytes, rows, ids, x, out);
+            };
+            run(plain);
+            for (int k = static_cast<int>(rng() % 7); k > 0; --k) pool.read_ahead(ex, sh, w13_bytes, w2_bytes, guess);
+            if (round % 3 == 0) std::this_thread::sleep_for(std::chrono::microseconds(rng() % 200));
+            run(ahead);
+            SEPPIA_TEST_CHECK(std::memcmp(plain.data(), ahead.data(), plain.size() * sizeof(float)) == 0);
+            pool.read_ahead(ex, sh, w13_bytes, w2_bytes, guess);
+            if (round % 4 == 0) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            pool.stop_reading_ahead();
+        }
+    }
+    ExpertPoolPlan bad = plan_split_expert_pool(std::vector<std::vector<int>>(2, std::vector<int>(4, 0)), std::vector<double>{0.5, 1.0}, 0);
+    bad.worker_group = {0, 0, 0, 0, 0, 0, 0, 0};  // one group over two parts
+    SEPPIA_TEST_THROWS(ExpertPool(bad, hidden, inter), std::runtime_error);
+}
+
 }  // namespace
+
+void s16_rows(const uint8_t* w, int r0, int r1, int cols, const float* x, float* y) {
+    std::vector<std::byte> in(detail::s16_input_bytes(cols));
+    detail::round_input_s16_avx2(x, cols, in.data());
+    const void* const from = in.data();
+    detail::mxfp4_rows_s16_avx2(w, r0, r1, cols, &from, 1, &y);
+}
+
+// MXFP4 rows times inputs in 16 bit: both loops equal, near the exact product, the same bits alone, in a batch and at other cuts;
+// NaN and infinity stay visible, tiny blocks count as zero, one large value costs only its own block.
+void test_mxfp4_s16_rows() {
+    const os::CpuFeatures cpu = os::probe_cpu_features();
+    const bool avx2 = cpu.has_avx2 && cpu.has_fma;
+    SplitMix64 rng;
+    constexpr int rows = 37, nt = 35;
+    for (const int cols : {32, 96, 288, 640, 2304, 5120}) {
+        const auto w = make_mxfp4_matrix(rng, rows, cols, false);
+        const auto exact = dequant_mxfp4_f64(w, rows, cols);
+        std::vector<float> x(static_cast<std::size_t>(nt) * cols);
+        for (float& v : x) v = rng.uniform(-3.0f, 3.0f) * (rng.next() % 400 == 0 ? 300.0f : 1.0f);
+        if (cols > 32) std::fill_n(x.begin() + cols, 32, 0.0f);
+        if (cols > 32) std::fill_n(x.begin() + 2 * cols, 32, 1e-36f);
+        const std::size_t bytes = (detail::s16_input_bytes(cols) + 63u) & ~std::size_t{63};
+        std::vector<std::byte> plain(bytes * nt), fast(bytes * nt);
+        std::array<const void*, nt> from{};
+        std::vector<float> y(static_cast<std::size_t>(nt) * rows), yp = y;
+        std::array<float*, nt> to{}, top{};
+        for (std::size_t t = 0; t < nt; ++t) {
+            detail::round_input_s16_plain(&x[t * cols], cols, &plain[t * bytes]);
+            if (avx2) detail::round_input_s16_avx2(&x[t * cols], cols, &fast[t * bytes]);
+            from[t] = &plain[t * bytes], to[t] = &y[t * rows], top[t] = &yp[t * rows];
+        }
+        SEPPIA_TEST_CHECK(!avx2 || plain == fast);
+        detail::mxfp4_rows_s16_plain(w.data(), 0, rows, cols, from.data(), nt, top.data());
+        std::vector<double> ref;
+        for (int t = 0; t < nt; ++t) {
+            for (int r = 0; r < rows; ++r) {
+                double sum = 0.0;
+                for (int c = 0; c < cols; ++c) sum += exact[static_cast<std::size_t>(r) * cols + c] * static_cast<double>(x[static_cast<std::size_t>(t) * cols + c]);
+                ref.push_back(sum);
+            }
+        }
+        std::fprintf(stderr, "s16 rows, %d columns: relative error %.1e\n", cols, rel_l2_f64(yp, ref));
+        SEPPIA_TEST_CHECK(rel_l2_f64(yp, ref) < 2e-4);  // the inputs come in bf16, whose own rounding is 2e-3
+        if (!avx2) continue;
+        detail::mxfp4_rows_s16_avx2(w.data(), 0, rows, cols, from.data(), nt, to.data());
+        SEPPIA_TEST_CHECK(std::memcmp(y.data(), yp.data(), y.size() * sizeof(float)) == 0);
+        for (std::size_t t = 0; t < nt; ++t) {
+            for (int r0 = 0; r0 < rows; r0 += 7) {
+                std::array<float, 7> one{};
+                float* const at = one.data();
+                const int n = std::min(7, rows - r0);
+                detail::mxfp4_rows_s16_avx2(w.data(), r0, r0 + n, cols, &from[t], 1, &at);
+                SEPPIA_TEST_CHECK(std::memcmp(at, to[t] + r0, static_cast<std::size_t>(n) * sizeof(float)) == 0);
+            }
+        }
+        for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+            x[5] = bad;
+            detail::round_input_s16_plain(x.data(), cols, plain.data());
+            detail::round_input_s16_avx2(x.data(), cols, fast.data());
+            detail::mxfp4_rows_s16_avx2(w.data(), 0, rows, cols, from.data(), 1, to.data());
+            detail::mxfp4_rows_s16_plain(w.data(), 0, rows, cols, from.data(), 1, top.data());
+            for (int r = 0; r < rows; ++r) SEPPIA_TEST_CHECK(std::isnan(y[static_cast<std::size_t>(r)]) && std::isnan(yp[static_cast<std::size_t>(r)]));
+        }
+    }
+    if (!avx2) return;
+    std::vector<uint8_t> block(17, 0x11u);
+    block[0] = 0xFFu;  // the exponent for NaN
+    const std::vector<float> ones(32, 1.0f);
+    float y = 0.0f;
+    s16_rows(block.data(), 0, 1, 32, ones.data(), &y);
+    SEPPIA_TEST_CHECK(std::isnan(y));
+}
 
 // Experts divided over CPU nodes: every number has the same bits as one whole expert computed for one token,
 // whatever the split, the number of threads and the batch.
@@ -1176,11 +1303,11 @@ void test_expert_pool_parts_same_bits() {
                 const float* in = x.data() + static_cast<std::ptrdiff_t>(p / top_k) * hidden;
                 float* dst = out.data() + static_cast<std::ptrdiff_t>(p) * hidden;
                 if (avx2) {
-                    detail::mxfp4_matvec_avx2(w, 0, inter, hidden, in, 1, g.data(), inter);
-                    detail::mxfp4_matvec_avx2(w, inter, 2 * inter, hidden, in, 1, u.data(), inter);
+                    s16_rows(w, 0, inter, hidden, in, g.data());
+                    s16_rows(w, inter, 2 * inter, hidden, in, u.data());
                     detail::eval_up_act_row_avx2(mode, g.data(), u.data(), inter,
                                                  sh.swiglu_limit, 0.0f, a.data());
-                    detail::mxfp4_matvec_avx2(d, 0, hidden, inter, a.data(), 1, dst, hidden);
+                    s16_rows(d, 0, hidden, inter, a.data(), dst);
                 } else {
                     convert_row_bf16(in, hidden, xb.data());
                     detail::mxfp4_matvec_scalar_bf16(w, 0, inter, hidden, xb.data(), 1, g.data(), inter);
@@ -1495,7 +1622,9 @@ void test_expert_pool_quant_formats() {
 }
 
 int main() {
+    test_mxfp4_s16_rows();
     test_expert_pool_parts_same_bits();
+    test_read_ahead_changes_nothing();
     test_quant_rows_right_and_same_bits();
     test_expert_pool_quant_formats();
     return seppia::test::run("spill_moe_host", [] {

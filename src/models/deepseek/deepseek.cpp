@@ -767,6 +767,23 @@ void DeepSeekRuntime::keep_cpu_expert_rows(int rows) noexcept {
     if (cpu_expert_rows_ > 0) cpu_expert_rows_ = std::clamp(rows, 1, cpu_expert_rows_);
 }
 
+void DeepSeekRuntime::read_engram_ahead(int32_t token) {
+    int slot = 0;
+    for (const int lid : schedule_.engram_layer_ids) {
+        if (lid < 0 || static_cast<std::size_t>(lid) >= weights_->layers.size()) continue;
+        const auto& lw = weights_->layers[static_cast<std::size_t>(lid)];
+        if (!lw.has_engram || !lw.engram_host.loaded()) continue;
+        if (slot >= static_cast<int>(state_->engram_ready_ev.size())) return;
+        HostTablePrefetchJob job{};
+        job.slot = slot;
+        job.table = &lw.engram_host.host_table();
+        job.row_ids_u64.resize(static_cast<std::size_t>(k_engram_total_heads));
+        hash_engram_tokens(lw.engram_host.params(), std::span<const int32_t>(&token, 1), state_->recent_tokens, job.row_ids_u64);
+        state_->engram_worker.submit(std::move(job));  // no destination: only the cache in RAM is filled, the table's own or the system's
+        ++slot;
+    }
+}
+
 void DeepSeekRuntime::recover() {
     cpu_expert_rows_ = cpu_draft_rows_ = 0;
     if (weights_ && weights_->spill_moe) weights_->spill_moe->recover(stream_.get());
@@ -1582,6 +1599,7 @@ SpecStats DeepSeekRuntime::run_spec_decode(
         draft::Proposal prop{};
         const auto t_draft = std::chrono::steady_clock::now();
         if (max_k > 0) {
+            read_engram_ahead(anchor);
             prop = drafter.propose(anchor, pos, sampler.params.temperature,
                                    rng.seed + static_cast<uint64_t>(stats.rounds), s);
             n_draft = download_draft_tokens(prop, max_k, spec_draft_count_host_,

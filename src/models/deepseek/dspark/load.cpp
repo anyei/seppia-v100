@@ -343,9 +343,10 @@ DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
     logits_dev_ = cuda::DeviceBuffer(n * vocab * sizeof(float));
     prop_tokens_dev_ = cuda::DeviceBuffer(n * sizeof(int32_t));
     prop_conf_dev_ = cuda::DeviceBuffer(n * sizeof(float));
+    prop_chance_dev_ = cuda::DeviceBuffer(n * sizeof(float));
     markov_feat_dev_ = cuda::DeviceBuffer(n * static_cast<std::size_t>(weights_->markov_rank) * sizeof(__nv_bfloat16));
     {
-        auto pin = cuda::try_pin(n * (sizeof(int32_t) + sizeof(float)));
+        auto pin = cuda::try_pin(n * (sizeof(int32_t) + 2 * sizeof(float)));
         SEPPIA_CHECK(pin.has_value(), "deepseek::DeepSeekDSpark: no page-locked memory");
         host_out_ = std::move(*pin);
     }
@@ -360,15 +361,16 @@ DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
     measure([&](nn::Ctx& c) { emit_history(c, nullptr, k_dspark_history_rows, 0); });
     for (int rows = 1; rows <= max_draft_tokens_; ++rows) {
         measure([&](nn::Ctx& c) { emit_block(c, 0, rows); });
-        measure([&](nn::Ctx& c) { emit_head(c, 0, rows, 0.0f, 0); });
+        measure([&](nn::Ctx& c) { emit_head(c, 0, rows, 0.0f, 0, 0.0f); });
     }
     scratch_ = cuda::Arena(scratch);
 
     if (weights_->conf_proj == nullptr) {
         std::array<float, k_dspark_max_draft> ones;
         ones.fill(1.0f);
-        CUDA_CHECK(cudaMemcpyAsync(prop_conf_dev_.data(), ones.data(),
-                                   ones.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        for (auto* const buf : {&prop_conf_dev_, &prop_chance_dev_}) {
+            CUDA_CHECK(cudaMemcpyAsync(buf->data(), ones.data(), ones.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        }
         cuda::sync_setup(stream);
     }
 }

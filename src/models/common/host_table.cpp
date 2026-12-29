@@ -780,13 +780,46 @@ void HostTable::gather_rows_raw(std::span<const int32_t> row_ids, std::byte* dst
     gather_rows_u64(wide, dst);
 }
 
+void HostTable::touch_disk() const noexcept {
+    if (!is_unbuffered_direct() || shards_.empty()) return;
+    const Shard& sh = shards_.front();
+    const std::size_t align = direct_align_bytes_[sh.file_index];
+    try {
+        thread_local DirectGatherScratch scratch;
+        const std::size_t begin = sh.file_offset & ~(align - 1);
+        owned_files_[sh.file_index].read_direct(begin, scratch.slab.ensure(align, align), align);
+    } catch (...) {  // the next real read reports it
+    }
+}
+
+namespace {
+// Some SSDs need 11-15 ms for 24 rows after 5-30 ms without a read, else 1.2 ms. A step is longer than that pause.
+constexpr std::chrono::milliseconds k_touch_every{2};
+constexpr std::chrono::milliseconds k_awake_for{300};
+}  // namespace
+
 void HostTablePrefetchWorker::run_loop() noexcept {
     for (;;) {
         QueueItem item{};
         bool skip_for_err = false;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            work_cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+            const auto has_work = [&] { return stop_ || !queue_.empty(); };
+            while (awake_table_ != nullptr && !work_cv_.wait_for(lk, k_touch_every, has_work)) {
+                if (awake_table_ == nullptr) break;  // cancelled meanwhile
+                if (std::chrono::steady_clock::now() > awake_until_) {
+                    awake_table_ = nullptr;
+                    break;
+                }
+                const HostTable* const table = awake_table_;
+                is_touching_ = true;
+                lk.unlock();
+                table->touch_disk();
+                lk.lock();
+                is_touching_ = false;
+                done_cv_.notify_all();
+            }
+            work_cv_.wait(lk, has_work);
             if (stop_) return;
             item = std::move(queue_.front());
             queue_.pop_front();
@@ -810,9 +843,14 @@ void HostTablePrefetchWorker::run_loop() noexcept {
                 step_err = std::current_exception();
             }
         }
+        const HostTable* const table = !step_err && item.job.table != nullptr && item.job.table->is_unbuffered_direct() ? item.job.table : nullptr;
         item.job = {};
         {
             std::lock_guard<std::mutex> lk(mu_);
+            if (table != nullptr) {
+                awake_table_ = table;
+                awake_until_ = std::chrono::steady_clock::now() + k_awake_for;
+            }
             if (step_err && !err_) err_ = step_err;
             completed_seq_[slot] = item.seq;
         }
@@ -828,6 +866,7 @@ void HostTablePrefetchWorker::drop_pending_unlocked() noexcept {
             completed_seq_[static_cast<std::size_t>(item.job.slot)] = item.seq;
         }
         dropped.swap(queue_);
+        awake_table_ = nullptr;
     }
     done_cv_.notify_all();
     dropped.clear();
@@ -867,18 +906,16 @@ void HostTablePrefetchWorker::cancel_pending() {
 
 void HostTablePrefetchWorker::drain() {
     std::unique_lock<std::mutex> lk(mu_);
-    done_cv_.wait(lk, [&] {
-        return completed_seq_[0] == submitted_seq_[0] && completed_seq_[1] == submitted_seq_[1];
-    });
+    done_cv_.wait(lk, [&] { return is_idle_locked(); });
+    awake_table_ = nullptr;
     if (err_) std::rethrow_exception(std::exchange(err_, nullptr));
 }
 
 void HostTablePrefetchWorker::cancel_noexcept() noexcept {
     drop_pending_unlocked();
     std::unique_lock<std::mutex> lk(mu_);
-    done_cv_.wait(lk, [&] {
-        return completed_seq_[0] == submitted_seq_[0] && completed_seq_[1] == submitted_seq_[1];
-    });
+    done_cv_.wait(lk, [&] { return is_idle_locked(); });
+    awake_table_ = nullptr;
     err_ = nullptr;
 }
 

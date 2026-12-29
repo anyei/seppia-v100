@@ -2797,10 +2797,9 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 const nn::Tensor<const __nv_bfloat16> x_wave{x.data + x_off, wave, hidden};
                 moe.decode_chunked(c, x_wave, slot_idx.data + k_off, top_wts.data + k_off,
                                    moe_acc.data + x_off, mws);
-                const bool is_last_wave = (row0 + wave >= tokens);
                 weights_->spill_moe->record_layer_merge(
                     lw.moe.spill_index, wave, top_idx.data + k_off, top_wts.data + k_off,
-                    moe_acc.data + x_off, false, nullptr, 0, c.stream, use_pdl, is_last_wave);
+                    moe_acc.data + x_off, false, nullptr, 0, c.stream, use_pdl);
             }
         } else if (use_exl3_v2) {
             moe_slots_f32 = kernels::moe::exl3_up_down_slots(

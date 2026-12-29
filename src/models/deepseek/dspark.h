@@ -33,6 +33,9 @@ namespace seppia::models::deepseek {
 inline constexpr int k_dspark_block_size = 5;
 inline constexpr int k_dspark_max_draft = 4;
 inline constexpr int k_dspark_markov_rank = 256;
+// A word is guessed while the chance that it and all before it are right is at least this. A replay of 1,600 written words, a round of n words
+// costing 34 / 46 / 57 / 70 / 85 ms: 41.7 words per second at 0.3, 42.4 at 0.4, 42.1 at 0.5 and 42.0 at 0.6; 41.6 with 0.6 for each word alone.
+inline constexpr float k_dspark_least_chance = 0.45f;
 inline constexpr int k_dspark_conf_in_dim = k_hidden_dim + k_dspark_markov_rank;
 inline constexpr int k_dspark_history_rows = k_window_tokens;  // a draft looks back this far
 
@@ -85,13 +88,21 @@ namespace dk {
 void fill_block_tokens(const int32_t* anchor_dev, int32_t noise_token, int block_size,
                        int32_t* out_tokens_dev, Stream stream);
 
-// feature = w1[previous token] (out_feat_bf16, also for the confidence), logits += w2 * feature, then one word:
+// The four steps of one guessed word. `chance`: where the chance is that all guesses up to this word are right; when that is below `least`
+// the steps leave at once and their results mean nothing. Null: always done.
+// 1. feature = w1[previous token], zeros if there is no such word.
+void markov_feature(const int32_t* prev_tok_dev, const __nv_bfloat16* w1_bf16, int vocab, int rank, const float* chance, float least,
+                    __nv_bfloat16* out_feat_bf16, Stream stream);
+// 2. How sure the drafter is of this word, and out_chance[0] = that * out_chance[-1] (the first word: that alone). 0 behind an unwanted word.
+// It looks at the word before, never at the word itself: only so may it decide whether the word is used without bending what is drawn.
+void rate_guess(const __nv_bfloat16* state_bf16, const __nv_bfloat16* feat_bf16, const float* conf_w_f32, int hidden, int rank, bool is_first,
+                float least, float* out_conf, float* out_chance, Stream stream);
+// 3 and 4. logits += w2 * feature, then one word:
 // temperature 0: the best one, the first of equals; else a draw from softmax(logits / temperature) over all words, so the
 // logits as they stand afterwards are what head::verify_accept needs to accept or refuse it fairly.
-// w1 or w2 null: the logits stay as they are. block_best: pick_scratch_bytes.
-void markov_pick(float* logits_f32, const int32_t* prev_tok_dev, const __nv_bfloat16* w1_bf16, const __nv_bfloat16* w2_bf16, int vocab,
-                 int rank, __nv_bfloat16* out_feat_bf16, float temperature, uint64_t seed, int pos, float2* block_best,
-                 int32_t* out_tok_dev, Stream stream);
+// feature or w2 null: the logits stay as they are. block_best: pick_scratch_bytes.
+void markov_pick(float* logits_f32, const __nv_bfloat16* feat_bf16, const __nv_bfloat16* w2_bf16, int vocab, int rank, float temperature,
+                 uint64_t seed, int pos, const float* chance, float least, float2* block_best, int32_t* out_tok_dev, Stream stream);
 constexpr std::size_t pick_scratch_bytes(int vocab) noexcept { return (static_cast<std::size_t>(vocab) + 255u) / 256u * 8u; }
 
 void eval_conf_pre_norm(const __nv_bfloat16* hcout_pre_norm_bf16,
@@ -179,7 +190,9 @@ class DeepSeekDSpark final : public draft::Drafter {
     void add_history(const __nv_bfloat16* taps, int rows, int pos0, Stream stream);
     void emit_history(nn::Ctx& c, const __nv_bfloat16* taps, int rows, int pos0) const;
     void emit_block(nn::Ctx& c, int pos, int rows) const;
-    void emit_head(nn::Ctx& c, int pos, int rows, float temperature, uint64_t seed) const;
+    void emit_rating(int row, float least, Stream stream) const;
+    void emit_head(nn::Ctx& c, int pos, int rows, float temperature, uint64_t seed, float least) const;
+    float least_chance() const noexcept { return settings_.min_confidence_explicit ? settings_.min_confidence : k_dspark_least_chance; }
     void forget_from(int pos) noexcept;
     const DSparkStepMeta* step_meta_dev() const noexcept {
         return static_cast<const DSparkStepMeta*>(mapped_meta_ ? mapped_meta_.device_ptr() : meta_dev_.data());
@@ -213,11 +226,12 @@ class DeepSeekDSpark final : public draft::Drafter {
     cuda::DeviceBuffer hcout_post_norm_dev_;
     cuda::DeviceBuffer logits_dev_;
     cuda::DeviceBuffer prop_tokens_dev_;
-    cuda::DeviceBuffer prop_conf_dev_;
+    cuda::DeviceBuffer prop_conf_dev_;    // of each word alone
+    cuda::DeviceBuffer prop_chance_dev_;  // of the word and all before it
     cuda::DeviceBuffer prop_count_dev_;
     cuda::DeviceBuffer markov_feat_dev_;
 
-    cuda::PinnedHost host_out_;  // tokens, then confidences
+    cuda::PinnedHost host_out_;  // tokens, confidences, chances
 
     std::vector<int32_t> ctx_tokens_;
     std::vector<cuda::DeviceBuffer> ckpt_rings_;

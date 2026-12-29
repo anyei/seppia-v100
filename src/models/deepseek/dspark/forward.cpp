@@ -267,7 +267,7 @@ void DeepSeekDSpark::emit_block(nn::Ctx& c, int pos, int rows) const {
                 moe.decode_chunked(c, norm_in, places.data, wts.data, out.data, {});
                 if (live) {
                     pool_.spill->record_layer_merge(lw.spill_index, rows, ids.data, wts.data, out.data, false, nullptr, 0, c.stream,
-                                                    pdl, true);
+                                                    pdl);
                 }
             } else {
                 moe.decode(c, norm_in, ids.data, wts.data, nullptr, nullptr, out.data);
@@ -294,7 +294,27 @@ void DeepSeekDSpark::emit_block(nn::Ctx& c, int pos, int rows) const {
                             static_cast<__nv_bfloat16*>(const_cast<void*>(hcout_post_norm_dev_.data())), c.stream);
 }
 
-void DeepSeekDSpark::emit_head(nn::Ctx& c, int pos, int rows, float temperature, uint64_t seed) const {
+// How likely the word of this row is right. Needs the word before it, not the output head.
+void DeepSeekDSpark::emit_rating(int row, float least, Stream stream) const {
+    const auto r = static_cast<std::size_t>(row), rank = static_cast<std::size_t>(weights_->markov_rank);
+    auto* const feat = static_cast<__nv_bfloat16*>(const_cast<void*>(markov_feat_dev_.data())) + r * rank;
+    auto* const chance = static_cast<float*>(const_cast<void*>(prop_chance_dev_.data())) + r;
+    const float* const before = row > 0 && weights_->conf_proj != nullptr ? chance - 1 : nullptr;
+    if (weights_->markov_w1.data != nullptr && weights_->markov_w2.data != nullptr) {
+        dk::markov_feature(row == 0 ? &step_meta_dev()->anchor_token : static_cast<const int32_t*>(prop_tokens_dev_.data()) + (r - 1),
+                           static_cast<const __nv_bfloat16*>(weights_->markov_w1.data), weights_->vocab, weights_->markov_rank, before, least,
+                           feat, stream);
+    } else {
+        CUDA_CHECK(cudaMemsetAsync(feat, 0, rank * sizeof(__nv_bfloat16), stream));
+    }
+    if (weights_->conf_proj == nullptr) return;
+    dk::rate_guess(static_cast<const __nv_bfloat16*>(hcout_pre_norm_dev_.data()) + r * static_cast<std::size_t>(weights_->hidden), feat,
+                   weights_->conf_proj, weights_->hidden, weights_->markov_rank, row == 0, least,
+                   static_cast<float*>(const_cast<void*>(prop_conf_dev_.data())) + r, chance, stream);
+}
+
+// The words, one after the other. The first row has been rated already.
+void DeepSeekDSpark::emit_head(nn::Ctx& c, int pos, int rows, float temperature, uint64_t seed, float least) const {
     auto frame = c.scope();
     const int vocab = weights_->vocab, hidden = weights_->hidden, rank = weights_->markov_rank;
     auto* const logits = static_cast<float*>(const_cast<void*>(logits_dev_.data()));
@@ -304,19 +324,14 @@ void DeepSeekDSpark::emit_head(nn::Ctx& c, int pos, int rows, float temperature,
     auto best = c.alloc_ws(dk::pick_scratch_bytes(vocab));
     if (c.is_measuring()) return;
 
-    auto* const toks = static_cast<int32_t*>(const_cast<void*>(prop_tokens_dev_.data()));
-    auto* const feat = static_cast<__nv_bfloat16*>(const_cast<void*>(markov_feat_dev_.data()));
     const bool has_markov = weights_->markov_w1.data != nullptr && weights_->markov_w2.data != nullptr;
-    if (!has_markov) CUDA_CHECK(cudaMemsetAsync(feat, 0, markov_feat_dev_.bytes(), c.stream));
-    for (int r = 0; r < rows; ++r) {
-        const auto r_z = static_cast<std::size_t>(r);
-        dk::markov_pick(logits + r_z * vocab, r == 0 ? &step_meta_dev()->anchor_token : toks + (r - 1),
-                        static_cast<const __nv_bfloat16*>(weights_->markov_w1.data), static_cast<const __nv_bfloat16*>(weights_->markov_w2.data),
-                        vocab, rank, feat + r_z * rank, temperature, seed, pos + r, static_cast<float2*>(best.data), toks + r, c.stream);
-    }
-    if (weights_->conf_proj != nullptr) {
-        dk::eval_conf_pre_norm(static_cast<const __nv_bfloat16*>(hcout_pre_norm_dev_.data()), feat, weights_->conf_proj, hidden, rank,
-                               rows, static_cast<float*>(const_cast<void*>(prop_conf_dev_.data())), c.stream);
+    for (int row = 0; row < rows; ++row) {
+        const auto r = static_cast<std::size_t>(row);
+        if (row > 0) emit_rating(row, least, c.stream);
+        dk::markov_pick(logits + r * vocab, has_markov ? static_cast<const __nv_bfloat16*>(markov_feat_dev_.data()) + r * rank : nullptr,
+                        static_cast<const __nv_bfloat16*>(weights_->markov_w2.data), vocab, rank, temperature, seed, pos + row,
+                        static_cast<const float*>(prop_chance_dev_.data()) + r, least, static_cast<float2*>(best.data),
+                        static_cast<int32_t*>(const_cast<void*>(prop_tokens_dev_.data())) + r, c.stream);
     }
 }
 
@@ -337,22 +352,33 @@ draft::Proposal DeepSeekDSpark::propose(int32_t anchor_token, int token_pos, flo
         emit_block(c, token_pos, rows);
     }
     history_from_ = std::max(history_from_, token_pos + rows - ring_slots_);  // the draft's own rows took the place of the oldest
-    {
-        nn::Ctx c = nn::Ctx::over(scratch_.data(), scratch_.capacity_bytes(), stream);
-        emit_head(c, token_pos, rows, temperature, seed);
-    }
     if (in_pool) pool_.end(rows);
 
     const auto n = static_cast<std::size_t>(rows);
     auto* const host_tokens = reinterpret_cast<int32_t*>(host_out_.data());
     auto* const host_conf = reinterpret_cast<float*>(host_tokens + k_dspark_max_draft);
+    auto* const host_chance = host_conf + k_dspark_max_draft;
+    const bool is_logged = std::getenv("SEPPIA_ROUND_LOG") != nullptr;
+    const float wanted = least_chance(), least = is_logged ? 0.0f : wanted;  // the log shows all words
+    emit_rating(0, least, stream);
+    CUDA_CHECK(cudaMemcpyAsync(host_chance, prop_chance_dev_.data(), sizeof(float), cudaMemcpyDeviceToHost, stream));
+    cuda::sync_download(stream);
+    if (!(host_chance[0] >= least)) {  // the usual end where the text is hard to guess: no output head, no words
+        prop.max_tokens = 0;
+        return prop;
+    }
+    {
+        nn::Ctx c = nn::Ctx::over(scratch_.data(), scratch_.capacity_bytes(), stream);
+        emit_head(c, token_pos, rows, temperature, seed, least);
+    }
     CUDA_CHECK(cudaMemcpyAsync(host_tokens, prop_tokens_dev_.data(), n * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(host_conf, prop_conf_dev_.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(host_chance, prop_chance_dev_.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
     cuda::sync_download(stream);
     int keep = 0;
-    while (keep < rows && host_conf[keep] >= settings_.min_confidence) ++keep;
-    if (std::getenv("SEPPIA_ROUND_LOG") != nullptr) {
-        std::string line = "draft at " + std::to_string(token_pos) + ":";
+    while (keep < rows && host_chance[keep] >= wanted) ++keep;
+    if (is_logged) {
+        std::string line = "draft at " + std::to_string(token_pos) + " after " + std::to_string(anchor_token) + ":";
         for (int i = 0; i < rows; ++i) {
             std::array<char, 48> part{};
             std::snprintf(part.data(), part.size(), " %d (%.3f)", host_tokens[i], static_cast<double>(host_conf[i]));

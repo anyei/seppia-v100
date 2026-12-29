@@ -37,6 +37,29 @@ bool bind_new_pages(int node) noexcept {
 
 }  // namespace
 
+PagesOnNode::PagesOnNode(int node) noexcept {
+#ifndef _WIN32
+    if (node < 0 || node >= 64 || !os::is_numa_node_allowed(node)) return;
+    int mode = 0;
+    unsigned long nodes = 0;
+    if (::syscall(SYS_get_mempolicy, &mode, &nodes, 65ul, nullptr, 0ul) != 0) return;
+    constexpr int k_mpol_preferred = 1;
+    const unsigned long mask = 1ul << static_cast<unsigned>(node);
+    // Not "bind": on a node full of locked pages that could end the program. These are a few MB, "preferred" finds room for them.
+    if (::syscall(SYS_set_mempolicy, k_mpol_preferred, &mask, 65ul) != 0) return;
+    old_mode_ = mode;
+    old_nodes_ = nodes;
+#else
+    (void)node;
+#endif
+}
+
+PagesOnNode::~PagesOnNode() {
+#ifndef _WIN32
+    if (old_mode_ >= 0) (void)::syscall(SYS_set_mempolicy, old_mode_, old_nodes_ != 0 ? &old_nodes_ : nullptr, old_nodes_ != 0 ? 65ul : 0ul);
+#endif
+}
+
 void run_threads(int count, const std::function<void(int)>& body) {
     std::mutex mu;
     std::exception_ptr error;

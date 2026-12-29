@@ -177,6 +177,9 @@ struct ExpertPoolPlan {
     std::vector<double> part_end;
     std::vector<int> worker_part;
     std::vector<int> caller_cpu_set;
+    // Threads of a group share a last-level cache and always get the same rows of an expert first. Numbered through all parts, in their
+    // order. Empty: one group per part.
+    std::vector<int> worker_group;
 };
 
 // First row of a part when `rows` rows are divided at the running shares `part_end`; whole groups of 16 rows.
@@ -395,6 +398,14 @@ class ExpertPool {
                    std::size_t w13_stride_bytes, std::size_t w2_stride_bytes, int rows,
                    std::span<const int32_t> ids_host, std::span<const float> x_host,
                    std::span<float> out_host);
+
+    // Experts the next run_layer may need, the likeliest first: until then the waiting threads read them into their caches. Never changes
+    // a result. Only with experts divided over nodes. Same thread as run_layer; ids that do not exist are left out.
+    void read_ahead(const kernels::Expert& host_expert, const kernels::MoeShape& shape, std::size_t w13_stride_bytes,
+                    std::size_t w2_stride_bytes, std::span<const int32_t> experts) noexcept;
+    // Returns when no thread reads any more: before the experts' memory goes away.
+    void stop_reading_ahead() noexcept;
+    bool can_read_ahead() const noexcept;
 
     // Split gate and up, rows as in the file. Buffers grow to the largest batch seen and stay.
     void run_batch(const ExpertBatch& batch);

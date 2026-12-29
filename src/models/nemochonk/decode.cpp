@@ -1149,8 +1149,7 @@ void NemochonkRuntime::run_latent_moe_exec(
                             moe_w.spill_index, wave, inline_spill_raw.data + k_off,
                             inline_spill_wts.data + k_off, lat_out_f32_ptr + lat_off, false,
                             is_last_wave ? next_dense_weight : nullptr,
-                            is_last_wave ? next_dense_bytes : 0, c.stream, enable_pdl,
-                            is_last_wave);
+                            is_last_wave ? next_dense_bytes : 0, c.stream, enable_pdl);
                     }
                 }
             } else {

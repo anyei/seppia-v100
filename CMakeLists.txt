@@ -288,6 +288,8 @@ seppia_static_library(seppia_models_common_host
   src/models/common/spill/node_rows.cpp
   src/models/common/spill/quant_rows.cpp
   src/models/common/spill/quant_rows_avx2.cpp
+  src/models/common/spill/mxfp4_s16.cpp
+  src/models/common/spill/mxfp4_s16_avx2.cpp
   src/models/common/vision/probe.cpp
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
@@ -300,6 +302,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   endif()
   set_source_files_properties(src/models/common/spill/avx512.cpp PROPERTIES COMPILE_OPTIONS "${_sep_avx512_flags}")
   set_source_files_properties(src/models/common/spill/avx2.cpp src/models/common/spill/quant_rows_avx2.cpp
+    src/models/common/spill/mxfp4_s16_avx2.cpp
                               PROPERTIES COMPILE_OPTIONS "${_sep_avx2_flags}")
 endif()
 target_link_libraries(seppia_models_common_host PUBLIC seppia_core_host seppia_gpu_host seppia_edit_host seppia_lora_host seppia_weights seppia_text)
@@ -848,6 +851,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/deepseek/vision.cpp
     src/models/deepseek/kernels/dspark.cu
     src/models/deepseek/kernels/engram.cu
+    src/models/deepseek/kernels/small_copies.cu
     src/models/deepseek/kernels/vision.cu
     src/models/deepseek/kernels/vision_attention_sm70.cu
   )

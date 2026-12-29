@@ -36,6 +36,29 @@ void post_expand(const void* sub_bf16, const void* res_bf16, const float* post_m
                  const float* comb_f32, int tokens, int hidden, int hc_count, void* out_bf16,
                  Stream stream);
 
+// post_expand, pre_collapse and rms_norm in one kernel, with the same bits: between two halves of a layer most of a small kernel's time is
+// its start. If sub_f32 is given it is rounded first and sub_bf16 added to it (the experts' sum and the shared expert).
+struct ExpandToNormArgs {
+    const float* sub_f32 = nullptr;
+    const void* sub_bf16 = nullptr;
+    const void* res_bf16 = nullptr;
+    const float* post_mix = nullptr;
+    const float* comb = nullptr;
+    const float* pre_mix = nullptr;  // of the half that follows
+    const float* norm_w = nullptr;
+    void* out_bf16 = nullptr;
+    void* norm_out_bf16 = nullptr;
+    float eps = 0.0f;
+    int tokens = 0;
+    int hidden = 0;
+};
+bool can_expand_to_norm(int tokens, int hidden, int hc_count) noexcept;
+void expand_to_norm(const ExpandToNormArgs& args, Stream stream);
+
+// pre_collapse of post_expand without its `sub` part: what the next half sees of the streams alone.
+void pre_collapse_carried(const void* res_bf16, const float* comb_f32, const float* pre_mix_f32, int tokens, int hidden, int hc_count,
+                          void* out_bf16, Stream stream);
+
 void mean_streams(const void* x_bf16, int tokens, int hidden, int hc_count, void* out_bf16,
                   Stream stream);
 

@@ -1,4 +1,5 @@
 #include "models/common/spill/host.h"
+#include "models/common/spill/mxfp4_s16.h"
 #include "models/common/spill/quant_rows.h"
 
 #include "core/check.h"
@@ -26,7 +27,7 @@ using detail::k_mxfp4_block_bytes;
 using detail::k_mxfp4_qk;
 constexpr int k_spin_check_stride = 256;
 constexpr int k_worker_spin_us = 4000;
-constexpr int k_part_gate_rows = 32;  // rows per task when the experts are divided over CPU nodes
+constexpr int k_part_gate_rows = 16;  // rows per task when the experts are divided over CPU nodes
 constexpr int k_part_down_rows = 64;
 constexpr int k_batch_gate_rows = 96, k_batch_down_rows = 128;  // for many tokens per expert
 constexpr int k_caller_spin_us = 2000;
@@ -623,6 +624,23 @@ ExpertPoolPlan plan_split_expert_pool(std::span<const std::vector<int>> part_cpu
     SEPPIA_CHECK(plan.worker_count >= 1 && plan.worker_count <= k_max_split_pool_workers,
                  "plan_split_expert_pool: too few or too many cores");
     plan.worker_part.push_back(caller_part);
+
+    const os::CpuTopology topo = os::probe_cpu_topology();
+    const auto cache_of = [&](int cpu) {
+        const auto it = std::ranges::find_if(topo.l3_groups, [&](const os::CpuL3Group& g) { return std::ranges::find(g.physical_cpu_ids, cpu) != g.physical_cpu_ids.end(); });
+        return static_cast<int>(it - topo.l3_groups.begin());
+    };
+    std::vector<std::pair<int, int>> seen;  // part and cache of each group
+    for (int p = 0; p < static_cast<int>(part_cpus.size()); ++p) {
+        for (const int cpu : part_cpus[static_cast<std::size_t>(p)]) {
+            const std::pair key{p, cache_of(cpu)};
+            if (std::ranges::find(seen, key) == seen.end()) seen.push_back(key);
+        }
+    }
+    for (std::size_t w = 0; w < plan.worker_part.size(); ++w) {
+        const int cpu = w < plan.worker_cpu_sets.size() ? plan.worker_cpu_sets[w][0] : plan.caller_cpu_set[0];
+        plan.worker_group.push_back(static_cast<int>(std::ranges::find(seen, std::pair{plan.worker_part[w], cache_of(cpu)}) - seen.begin()));
+    }
     return plan;
 }
 
@@ -1179,6 +1197,18 @@ HostComputeProbe probe_host_compute(int worker_count) {
     return out;
 }
 
+// How the rows of an expert are computed: GGUF formats times inputs in 8 bit, MXFP4 times inputs in 16 bit; unset: the float loops.
+struct RowKind {
+    detail::QuantRowSpec spec{};
+    bool is_s16 = false;
+    constexpr explicit operator bool() const noexcept { return static_cast<bool>(spec); }
+};
+
+RowKind row_kind(kernels::ExpertFormat f, bool can_s16) noexcept {
+    if (f == kernels::ExpertFormat::mxfp4 && can_s16) return {{k_mxfp4_qk, k_mxfp4_block_bytes}, true};
+    return {detail::quant_row_spec(f), false};
+}
+
 struct alignas(64) ExpertPool::Impl {
     int worker_count = 1;
     int max_hidden = 0;
@@ -1195,7 +1225,7 @@ struct alignas(64) ExpertPool::Impl {
     AlignedBuffer x_bf16_all;
     AlignedBuffer act_f32_all;
     AlignedBuffer act_bf16_all;
-    AlignedBuffer x_q8_all;    // the same rounded to 8 bit, for GGUF formats; made at the first use
+    AlignedBuffer x_q8_all;    // the same rounded to 8 or 16 bit (RowKind); made at the first use
     AlignedBuffer act_q8_all;
     AlignedBuffer fused_partial_buf;
 
@@ -1214,8 +1244,8 @@ struct alignas(64) ExpertPool::Impl {
         CpuMoeIsa isa = CpuMoeIsa::scalar;
         bool use_avx2_act = false;
         bool use_fused_col_g32 = false;
-        detail::QuantRowSpec up_quant{};  // set: gate, up and down are rows of a GGUF format
-        detail::QuantRowSpec down_quant{};
+        RowKind up_quant{};  // set: rows times rounded inputs
+        RowKind down_quant{};
         const float* x_host = nullptr;
         float* out_host = nullptr;
     };
@@ -1224,6 +1254,25 @@ struct alignas(64) ExpertPool::Impl {
         std::atomic<uint64_t> generation{0};
         std::atomic<uint32_t> sleeping_workers{0};
         std::atomic<bool> stop{false};
+        std::atomic<uint64_t> ahead{0};  // number of the present guess, 0: none
+    };
+
+    // One group of threads: its next task of this layer, and of the guess (upper half: the guess's number).
+    struct alignas(64) GroupLine {
+        std::atomic<int> gate{0};
+        std::atomic<int> down{0};
+        std::atomic<uint64_t> ahead{0};
+    };
+    static constexpr int k_max_ahead = 16;
+    // Written while late readers may still look: they check the number again after every piece, and all ids are valid.
+    struct alignas(64) AheadSlot {
+        std::atomic<const uint8_t*> w13{nullptr}, w2{nullptr};
+        std::atomic<std::size_t> w13_stride{0}, w2_stride{0}, w13_row{0}, w2_row{0};
+        std::atomic<int> hidden{0}, inter{0}, count{0};
+        std::array<std::atomic<int>, k_max_ahead> ids{};
+    };
+    struct alignas(64) ReaderLine {
+        std::atomic<bool> is_reading{false};
     };
 
     struct alignas(64) JobLine {
@@ -1253,6 +1302,12 @@ struct alignas(64) ExpertPool::Impl {
     std::vector<double> part_end;
     std::vector<int> worker_part;
     std::vector<TicketLine> part_tickets;
+    std::vector<int> worker_group;
+    std::vector<int> part_group;  // first group of each part, then their number
+    std::vector<GroupLine> groups;
+    std::array<AheadSlot, 4> ahead_slots{};
+    uint64_t ahead_count = 0;
+    std::vector<ReaderLine> readers;
     DoneLine done_line{};
     SleepSync sleep_sync{};
     std::mutex err_mu;
@@ -1277,9 +1332,26 @@ struct alignas(64) ExpertPool::Impl {
                             static_cast<std::size_t>(max_hidden) * sizeof(float)),
           part_end(plan.part_end),
           worker_part(plan.worker_part),
-          part_tickets(plan.part_end.size()) {
+          part_tickets(plan.part_end.size()),
+          worker_group(plan.worker_group.empty() ? plan.worker_part : plan.worker_group),
+          readers(static_cast<std::size_t>(worker_count)) {
         SEPPIA_CHECK(part_end.empty() || worker_part.size() == static_cast<std::size_t>(worker_count) + 1u,
                      "ExpertPool: every thread needs a part");
+        if (!part_end.empty()) {
+            SEPPIA_CHECK(worker_group.size() == worker_part.size(), "ExpertPool: every thread needs a group");
+            const int n_groups = *std::ranges::max_element(worker_group) + 1;
+            std::vector<int> part_of(static_cast<std::size_t>(n_groups), -1);
+            for (std::size_t w = 0; w < worker_group.size(); ++w) {
+                SEPPIA_CHECK(worker_group[w] >= 0, "ExpertPool: bad group");
+                int& p = part_of[static_cast<std::size_t>(worker_group[w])];
+                SEPPIA_CHECK(p < 0 || p == worker_part[w], "ExpertPool: a group lies in one part");
+                p = worker_part[w];
+            }
+            SEPPIA_CHECK(part_of.front() == 0 && std::ranges::is_sorted(part_of) && std::ranges::all_of(part_of, [&](int p) { return p >= 0; }),
+                         "ExpertPool: groups are numbered in the order of the parts");
+            for (int p = 0; p <= part_count(); ++p) part_group.push_back(static_cast<int>(std::ranges::lower_bound(part_of, p) - part_of.begin()));
+            groups = std::vector<GroupLine>(static_cast<std::size_t>(n_groups));
+        }
         const int max_dim = std::max(max_hidden, max_inter);
         for (int w = 0; w <= worker_count; ++w) {
             WorkerScratch& ws = scratches[static_cast<std::size_t>(w)];
@@ -1349,14 +1421,20 @@ struct alignas(64) ExpertPool::Impl {
         return tile_buf;
     }
 
-    static constexpr std::size_t input_stride(const detail::QuantRowSpec& spec, int cols) noexcept {
-        return (detail::rounded_input_bytes(spec.block_cols, cols) + 63u) & ~std::size_t{63};
+    static constexpr std::size_t input_stride(const RowKind& kind, int cols) noexcept {
+        const std::size_t bytes = kind.is_s16 ? detail::s16_input_bytes(cols) : detail::rounded_input_bytes(kind.spec.block_cols, cols);
+        return (bytes + 63u) & ~std::size_t{63};
     }
-    void round_input(const detail::QuantRowSpec& spec, const float* x, int cols, std::byte* dst) const noexcept {
-        (job_line.job.use_avx2_act ? detail::round_input_avx2 : detail::round_input_plain)(spec.block_cols, x, cols, dst);
+    void round_input(const RowKind& kind, const float* x, int cols, std::byte* dst) const noexcept {
+        const bool avx2 = job_line.job.use_avx2_act;
+        if (kind.is_s16) return (avx2 ? detail::round_input_s16_avx2 : detail::round_input_s16_plain)(x, cols, dst);
+        (avx2 ? detail::round_input_avx2 : detail::round_input_plain)(kind.spec.block_cols, x, cols, dst);
     }
-    detail::QuantRowsFn quant_rows() const noexcept {
-        return job_line.job.use_avx2_act ? detail::quant_rows_avx2 : detail::quant_rows_plain;
+    void quant_rows(const RowKind& kind, kernels::ExpertFormat f, const uint8_t* w, int r0, int r1, int cols, const void* const* x, int nt,
+                    float* const* y) const noexcept {
+        const bool avx2 = job_line.job.use_avx2_act;
+        if (kind.is_s16) return (avx2 ? detail::mxfp4_rows_s16_avx2 : detail::mxfp4_rows_s16_plain)(w, r0, r1, cols, x, nt, y);
+        (avx2 ? detail::quant_rows_avx2 : detail::quant_rows_plain)(f, w, r0, r1, cols, x, nt, y);
     }
 
     // Values c0 to c1 of gate and up for every token of an expert, then the activation.
@@ -1375,8 +1453,8 @@ struct alignas(64) ExpertPool::Impl {
                 gate[i] = ws.temp_gu_buf.as<float>() + i * static_cast<std::size_t>(n);
                 up[i] = ws.temp_gu_buf.as<float>() + static_cast<std::size_t>(k_spill_tile_nt + t) * n;
             }
-            quant_rows()(job.host_expert.w13_format, w13_e, c0, c1, hidden, x.data(), nt, gate.data());
-            quant_rows()(job.host_expert.w13_format, w13_e, inter + c0, inter + c1, hidden, x.data(), nt, up.data());
+            quant_rows(job.up_quant, job.host_expert.w13_format, w13_e, c0, c1, hidden, x.data(), nt, gate.data());
+            quant_rows(job.up_quant, job.host_expert.w13_format, w13_e, inter + c0, inter + c1, hidden, x.data(), nt, up.data());
             for (int t = 0; t < nt; ++t) {
                 const auto i = static_cast<std::size_t>(t);
                 apply_up_act_row(mode, gate[i], up[i], n,
@@ -1398,7 +1476,7 @@ struct alignas(64) ExpertPool::Impl {
                 a[i] = act_q8_all.as<std::byte>() + pid * stride;
                 y[i] = job.out_host + pid * job.shape.hidden + r0;
             }
-            quant_rows()(job.host_expert.w2_format, w2_e, r0, r1, job.shape.inter, a.data(), nt, y.data());
+            quant_rows(job.down_quant, job.host_expert.w2_format, w2_e, r0, r1, job.shape.inter, a.data(), nt, y.data());
         }
     }
 
@@ -1531,7 +1609,7 @@ struct alignas(64) ExpertPool::Impl {
         const int chunk_rows = r1 - r0;
         if (chunk_rows <= 0) return;
         const std::size_t row_bytes = job.down_quant
-                                          ? job.down_quant.row_bytes(job.shape.inter)
+                                          ? job.down_quant.spec.row_bytes(job.shape.inter)
                                           : static_cast<std::size_t>(job.shape.inter / k_mxfp4_qk) * k_mxfp4_block_bytes;
         const auto* w2_e = static_cast<const uint8_t*>(job.host_expert.w2) +
                            static_cast<std::size_t>(e) * job.w2_stride_bytes;
@@ -1709,8 +1787,98 @@ struct alignas(64) ExpertPool::Impl {
         return (expert_row_begin(rows, part_end, part + 1) - expert_row_begin(rows, part_end, part) + chunk - 1) / chunk;
     }
 
-    // Only the rows of the thread's own node: first gate and up of all experts, then down. Down waits until every
-    // node has finished gate and up of that expert, and reads its own rows into the cache meanwhile.
+    // A group's tasks of `n` of expert e: the same for every layer and every guess, so that rows read ahead are found in its cache.
+    struct Share {
+        int begin = 0, count = 0;
+    };
+    static constexpr Share group_share(int n, int group, int n_groups, int e) noexcept {
+        const int at = (group + e) % n_groups, b = n * at / n_groups;
+        return {b, n * (at + 1) / n_groups - b};
+    }
+
+    // run(expert slot, task) for the tasks of one group that nobody took yet; `n` tasks per expert in the whole part.
+    template <class Run>
+    void take_tasks(std::atomic<int>& next, int n, int group, int n_groups, Run&& run) {
+        const int each = (n + n_groups - 1) / n_groups, total = job_line.job.n_missed * each;
+        while (next.load(std::memory_order_relaxed) < total && done_line.epoch_abort.load(std::memory_order_acquire) == 0) {
+            const int t = next.fetch_add(1, std::memory_order_relaxed);
+            if (t >= total) return;
+            const Share s = group_share(n, group, n_groups, expert_states[static_cast<std::size_t>(t / each)].expert_id);
+            if (t % each < s.count) run(t / each, s.begin + t % each);
+        }
+    }
+
+    static uint64_t read_lines(const uint8_t* p, std::size_t bytes) noexcept {
+        uint64_t sum = *static_cast<const volatile uint8_t*>(p);
+        const uint8_t* const end = p + bytes;
+        for (p += 64 - (reinterpret_cast<std::uintptr_t>(p) & 63u); p < end; p += 64) sum += *static_cast<const volatile uint8_t*>(p);
+        return sum;
+    }
+
+    // The group's rows of the guessed experts into the cache, by real loads (prefetch instructions are dropped when the RAM is busy).
+    // Ends within a few microseconds when work or another guess comes.
+    void read_ahead(int worker_idx, uint64_t number, uint64_t seen_gen) noexcept {
+        std::atomic<bool>& is_reading = readers[static_cast<std::size_t>(worker_idx)].is_reading;
+        is_reading.store(true, std::memory_order_seq_cst);
+        const auto stopped = [&]() noexcept {
+            return wake_line.ahead.load(std::memory_order_seq_cst) != number || wake_line.generation.load(std::memory_order_acquire) != seen_gen;
+        };
+        if (!stopped()) {
+            const AheadSlot& slot = ahead_slots[number % ahead_slots.size()];
+            constexpr auto relaxed = std::memory_order_relaxed;
+            const uint8_t *const w13 = slot.w13.load(relaxed), *const w2 = slot.w2.load(relaxed);
+            const std::size_t w13_stride = slot.w13_stride.load(relaxed), w2_stride = slot.w2_stride.load(relaxed);
+            const std::size_t w13_row = slot.w13_row.load(relaxed), w2_row = slot.w2_row.load(relaxed);
+            const int inter = slot.inter.load(relaxed), hidden = slot.hidden.load(relaxed), count = slot.count.load(relaxed);
+            const int part = worker_part[static_cast<std::size_t>(worker_idx)], first = part_group[static_cast<std::size_t>(part)];
+            const int n_groups = part_group[static_cast<std::size_t>(part) + 1u] - first, mine = worker_group[static_cast<std::size_t>(worker_idx)];
+            const int c0 = expert_row_begin(inter, part_end, part), c1 = expert_row_begin(inter, part_end, part + 1);
+            const int r0 = expert_row_begin(hidden, part_end, part), r1 = expert_row_begin(hidden, part_end, part + 1);
+            const int gn = part_tasks(inter, k_part_gate_rows, part), dn = part_tasks(hidden, k_part_down_rows, part);
+            const int gate_each = (gn + n_groups - 1) / n_groups, each = gate_each + (dn + n_groups - 1) / n_groups;
+            std::atomic<uint64_t>& next = groups[static_cast<std::size_t>(mine)].ahead;
+            const auto take = [&]() noexcept {
+                const uint64_t tag = number << 32;
+                for (uint64_t v = next.load(relaxed);;) {
+                    if ((v ^ tag) >> 32 != 0) {
+                        if (next.compare_exchange_weak(v, tag | 1u, relaxed)) return 0;
+                    } else if (v = next.fetch_add(1, relaxed); (v ^ tag) >> 32 == 0) {
+                        return static_cast<int>(v & 0xFFFFFFFFu);
+                    }
+                }
+            };
+            const auto read_rows = [&](const uint8_t* w, std::size_t row, int from, int end) noexcept {
+                constexpr std::size_t k_piece = 8192;
+                const uint8_t* const to = w + static_cast<std::size_t>(end) * row;
+                for (const uint8_t* p = w + static_cast<std::size_t>(from) * row; p < to; p += k_piece) {
+                    if (stopped()) return false;
+                    (void)read_lines(p, std::min(k_piece, static_cast<std::size_t>(to - p)));
+                }
+                return true;
+            };
+            while (!stopped()) {
+                const int t = take();
+                if (t >= count * each) break;
+                const int e = slot.ids[static_cast<std::size_t>(t / each)].load(relaxed), k = t % each;
+                if (k < gate_each) {
+                    const Share s = group_share(gn, mine - first, n_groups, e);
+                    if (k >= s.count) continue;
+                    const uint8_t* const w = w13 + static_cast<std::size_t>(e) * w13_stride;
+                    const int b = c0 + (s.begin + k) * k_part_gate_rows, end = std::min(c1, b + k_part_gate_rows);
+                    if (!read_rows(w, w13_row, b, end) || !read_rows(w, w13_row, inter + b, inter + end)) break;
+                } else {
+                    const Share s = group_share(dn, mine - first, n_groups, e);
+                    if (k - gate_each >= s.count) continue;
+                    const int b = r0 + (s.begin + k - gate_each) * k_part_down_rows;
+                    if (!read_rows(w2 + static_cast<std::size_t>(e) * w2_stride, w2_row, b, std::min(r1, b + k_part_down_rows))) break;
+                }
+            }
+        }
+        is_reading.store(false, std::memory_order_release);
+    }
+
+    // Only the rows of the thread's own node: first gate and up of all experts, then down; its own group's tasks before those of others.
+    // Down waits until every node has finished gate and up of that expert, and reads its own rows into the cache meanwhile.
     void execute_part(int worker_idx) {
         const EpochJob& job = job_line.job;
         const int part = worker_part[static_cast<std::size_t>(worker_idx)];
@@ -1718,19 +1886,21 @@ struct alignas(64) ExpertPool::Impl {
         const int r0 = expert_row_begin(job.shape.hidden, part_end, part), r1 = expert_row_begin(job.shape.hidden, part_end, part + 1);
         const int gn = part_tasks(job.shape.inter, k_part_gate_rows, part);
         const int dn = part_tasks(job.shape.hidden, k_part_down_rows, part);
-        std::atomic<int>& next = part_tickets[static_cast<std::size_t>(part)].next_task;
-        for (;;) {
-            if (done_line.epoch_abort.load(std::memory_order_acquire) != 0) return;
-            int task = next.fetch_add(1, std::memory_order_relaxed);
-            if (task < job.n_missed * gn) {
-                const int b = c0 + task % gn * k_part_gate_rows;
-                run_gate_up_task(worker_idx, task / gn, b, std::min(c1, b + k_part_gate_rows));
-                continue;
-            }
-            task -= job.n_missed * gn;
-            if (task >= job.n_missed * dn) return;
-            const int b = r0 + task % dn * k_part_down_rows;
-            run_down_task(worker_idx, task / dn, b, std::min(r1, b + k_part_down_rows));
+        const int first = part_group[static_cast<std::size_t>(part)], n_groups = part_group[static_cast<std::size_t>(part) + 1u] - first;
+        const int mine = worker_group[static_cast<std::size_t>(worker_idx)] - first;
+        for (int i = 0; i < n_groups; ++i) {
+            const int g = (mine + i) % n_groups;
+            take_tasks(groups[static_cast<std::size_t>(first + g)].gate, gn, g, n_groups, [&](int slot, int task) {
+                const int b = c0 + task * k_part_gate_rows;
+                run_gate_up_task(worker_idx, slot, b, std::min(c1, b + k_part_gate_rows));
+            });
+        }
+        for (int i = 0; i < n_groups; ++i) {
+            const int g = (mine + i) % n_groups;
+            take_tasks(groups[static_cast<std::size_t>(first + g)].down, dn, g, n_groups, [&](int slot, int task) {
+                const int b = r0 + task * k_part_down_rows;
+                run_down_task(worker_idx, slot, b, std::min(r1, b + k_part_down_rows));
+            });
         }
     }
 
@@ -1748,8 +1918,8 @@ struct alignas(64) ExpertPool::Impl {
         }
     }
 
-    // One batch in three rounds: inputs to f32, a copy per node; gate, up and activation; down. Each node takes its own rows.
-    enum class BatchRound : uint8_t { none, inputs, up, down };
+    // One batch in rounds: inputs to f32 or 16 bit, a copy per node; gate, up and activation; those to 16 bit; down. Each node takes its own rows.
+    enum class BatchRound : uint8_t { none, inputs, up, middle, down };  // middle: results of `up` to 16 bit
     struct BatchUnit {
         int expert = 0;
         int begin = 0;
@@ -1767,7 +1937,9 @@ struct alignas(64) ExpertPool::Impl {
         const int part = part_end.empty() ? 0 : worker_part[static_cast<std::size_t>(worker_idx)];
         std::atomic<int>& next = batch_tickets[static_cast<std::size_t>(part)].next_task;
         const int hidden = b.shape.hidden, inter = b.shape.inter;
-        float* const x = batch_x[static_cast<std::size_t>(part)].as<float>();
+        const RowKind s16 = row_kind(b.host_expert.w13_format, batch_s16);
+        const std::size_t x_stride = batch_stride(hidden), act_stride = batch_stride(inter);
+        std::byte* const x = batch_x[static_cast<std::size_t>(part)].as<std::byte>();
         const auto stopped = [&]() noexcept {
             return done_line.epoch_abort.load(std::memory_order_acquire) != 0 ||
                    (b.cancel != nullptr && b.cancel->load(std::memory_order_relaxed));
@@ -1775,8 +1947,23 @@ struct alignas(64) ExpertPool::Impl {
         if (batch_round == BatchRound::inputs) {
             for (int r = next.fetch_add(8, std::memory_order_relaxed); r < b.rows && !stopped();
                  r = next.fetch_add(8, std::memory_order_relaxed)) {
-                for (std::size_t i = static_cast<std::size_t>(r) * hidden, e = static_cast<std::size_t>(std::min(b.rows, r + 8)) * hidden; i < e; ++i) {
-                    x[i] = std::bit_cast<float>(static_cast<uint32_t>(b.x_bf16[i]) << 16);
+                for (int q = r; q < std::min(b.rows, r + 8); ++q) {
+                    const uint16_t* const from = b.x_bf16 + static_cast<std::size_t>(q) * hidden;
+                    std::byte* const to = x + static_cast<std::size_t>(q) * x_stride;
+                    float* const f = batch_s16 ? scratches[static_cast<std::size_t>(worker_idx)].x_f32_buf.as<float>() : reinterpret_cast<float*>(to);
+                    for (int i = 0; i < hidden; ++i) f[i] = std::bit_cast<float>(static_cast<uint32_t>(from[i]) << 16);
+                    if (batch_s16) round_input(s16, f, hidden, to);
+                }
+            }
+            return;
+        }
+        if (batch_round == BatchRound::middle) {
+            const int pairs = b.pair_begin.back();
+            for (int p = batch_next.fetch_add(8, std::memory_order_relaxed); p < pairs && !stopped();
+                 p = batch_next.fetch_add(8, std::memory_order_relaxed)) {
+                for (int q = p; q < std::min(pairs, p + 8); ++q) {
+                    round_input(s16, batch_act.as<float>() + static_cast<std::size_t>(q) * inter, inter,
+                                batch_act_s16.as<std::byte>() + static_cast<std::size_t>(q) * act_stride);
                 }
             }
             return;
@@ -1786,12 +1973,15 @@ struct alignas(64) ExpertPool::Impl {
         const int r0 = part_row(rows, part), r1 = part_row(rows, part + 1), chunks = (r1 - r0 + chunk - 1) / chunk;
         const kernels::UpActMode mode = kernels::resolve_up_act_mode(b.host_expert.gate_up, b.shape);
         const bool avx2 = job_line.job.use_avx2_act;
-        const auto multiply = avx2 ? detail::mxfp4_rows_avx2 : mxfp4_rows_scalar;
+        const auto multiply = [&](const uint8_t* w, int from, int end, int cols, const void* const* v, int nt, float* const* y) noexcept {
+            if (batch_s16) return quant_rows(s16, b.host_expert.w13_format, w, from, end, cols, v, nt, y);
+            mxfp4_rows_scalar(w, from, end, cols, v, nt, y);
+        };
         float* const act = batch_act.as<float>();
         constexpr int k_nt = 32;
-        std::array<const float*, k_nt> in;
+        std::array<const void*, k_nt> in;
         std::array<float*, k_nt> to, to_up;
-        std::array<float, 2 * k_nt * std::max(k_batch_gate_rows, k_batch_down_rows)> gu;
+        thread_local std::array<float, 2 * k_nt * std::max(k_batch_gate_rows, k_batch_down_rows)> gu;
         const int tasks = chunks * static_cast<int>(batch_units.size());
         for (int task = next.fetch_add(1, std::memory_order_relaxed); task < tasks && !stopped();
              task = next.fetch_add(1, std::memory_order_relaxed)) {
@@ -1804,7 +1994,8 @@ struct alignas(64) ExpertPool::Impl {
                 const int nt = std::min(k_nt, u.begin + u.count - p);
                 for (int t = 0; t < nt; ++t) {
                     const auto pair = static_cast<std::size_t>(p + t), i = static_cast<std::size_t>(t);
-                    in[i] = up ? x + static_cast<std::size_t>(b.pair_row[pair]) * hidden : act + pair * inter;
+                    in[i] = up ? static_cast<const void*>(x + static_cast<std::size_t>(b.pair_row[pair]) * x_stride)
+                               : batch_s16 ? static_cast<const void*>(batch_act_s16.as<std::byte>() + pair * act_stride) : act + pair * inter;
                     to[i] = up ? gu.data() + i * n_rows : b.out + pair * hidden + c0;
                     to_up[i] = gu.data() + static_cast<std::size_t>(k_nt + t) * n_rows;
                 }
@@ -1824,9 +2015,9 @@ struct alignas(64) ExpertPool::Impl {
         }
     }
 
-    static void mxfp4_rows_scalar(const uint8_t* w, int r0, int r1, int cols, const float* const* x, int nt,
+    static void mxfp4_rows_scalar(const uint8_t* w, int r0, int r1, int cols, const void* const* x, int nt,
                                   float* const* y) noexcept {
-        for (int t = 0; t < nt; ++t) detail::mxfp4_matvec_scalar_f32(w, r0, r1, cols, x[t], 1, y[t], r1 - r0);
+        for (int t = 0; t < nt; ++t) detail::mxfp4_matvec_scalar_f32(w, r0, r1, cols, static_cast<const float*>(x[t]), 1, y[t], r1 - r0);
     }
 
     const ExpertBatch* batch = nullptr;
@@ -1835,6 +2026,12 @@ struct alignas(64) ExpertPool::Impl {
     std::vector<TicketLine> batch_tickets;
     std::vector<AlignedBuffer> batch_x;
     AlignedBuffer batch_act;
+    AlignedBuffer batch_act_s16;
+    bool batch_s16 = false;  // inputs in 16 bit; else f32 and the plain loop
+    std::atomic<int> batch_next{0};
+    std::size_t batch_stride(int cols) const noexcept {
+        return batch_s16 ? input_stride({{k_mxfp4_qk, k_mxfp4_block_bytes}, true}, cols) : static_cast<std::size_t>(cols) * sizeof(float);
+    }
 
     // The job in job_line on all threads, the caller included; returns when all are done.
     void run_epoch() {
@@ -1845,6 +2042,7 @@ struct alignas(64) ExpertPool::Impl {
 
         const uint64_t next_gen = wake_line.generation.load(std::memory_order_relaxed) + 1u;
         wake_line.generation.store(next_gen, std::memory_order_seq_cst);
+        wake_line.ahead.store(0, std::memory_order_relaxed);  // nobody goes on with a guess after its layer
         if (wake_line.sleeping_workers.load(std::memory_order_seq_cst) != 0u) {
             {
                 std::lock_guard lk(sleep_sync.mu);
@@ -1927,7 +2125,13 @@ struct alignas(64) ExpertPool::Impl {
     }
 
     void worker_loop(int worker_idx) {
-        uint64_t seen_gen = 0;
+        uint64_t seen_gen = 0, seen_ahead = 0;
+        const auto look_ahead = [&] {
+            const uint64_t number = wake_line.ahead.load(std::memory_order_acquire);
+            if (number == seen_ahead) return;
+            seen_ahead = number;
+            if (number != 0) read_ahead(worker_idx, number, seen_gen);
+        };
         for (;;) {
             uint64_t cur = wake_line.generation.load(std::memory_order_acquire);
             if (cur == seen_gen && !wake_line.stop.load(std::memory_order_acquire)) {
@@ -1941,6 +2145,7 @@ struct alignas(64) ExpertPool::Impl {
                                           std::chrono::microseconds(k_worker_spin_us);
                     while (cur == seen_gen && !wake_line.stop.load(std::memory_order_acquire)) {
                         for (int sp = 0; sp < k_spin_check_stride; ++sp) {
+                            look_ahead();
                             os::cpu_relax();
                             cur = wake_line.generation.load(std::memory_order_acquire);
                             if (cur != seen_gen || wake_line.stop.load(std::memory_order_acquire)) {
@@ -2032,8 +2237,6 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
     SEPPIA_CHECK(shape.top_k > 0 && rows * shape.top_k <= impl_->max_pairs,
                  "ExpertPool::run_layer: rows * top_k exceeds capacity");
     SEPPIA_CHECK(can_compute_expert_rows(host_expert, shape), "ExpertPool::run_layer: unsupported expert format or layout");
-    const detail::QuantRowSpec up_quant = detail::quant_row_spec(host_expert.w13_format);
-    const detail::QuantRowSpec down_quant = detail::quant_row_spec(host_expert.w2_format);
     const bool use_fused_col_g32 = host_expert.w2_layout == kernels::ExpertLayout::mxfp4_col_g32;
     if (use_fused_col_g32) {
         SEPPIA_CHECK(host_expert.gate_up == kernels::GateUpLayout::nongated &&
@@ -2085,6 +2288,8 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
     if (n_missed == 0) return;
 
     const CpuMoeIsa isa = impl_->resolve_isa(rows);
+    const bool can_s16 = isa == CpuMoeIsa::avx2 && host_expert.gate_up == kernels::GateUpLayout::split && !use_fused_col_g32;
+    const RowKind up_quant = row_kind(host_expert.w13_format, can_s16), down_quant = row_kind(host_expert.w2_format, can_s16);
     const bool is_bf16_path = (isa == CpuMoeIsa::avx512_bf16 || isa == CpuMoeIsa::scalar);
     if (is_bf16_path && !up_quant) {
         for (int r = 0; r < rows; ++r) {
@@ -2119,7 +2324,10 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
             gate_tasks = 0;
             for (std::size_t p = 0; p < impl_->part_end.size(); ++p) {
                 gate_tasks += impl_->part_tasks(shape.inter, k_part_gate_rows, static_cast<int>(p));
-                impl_->part_tickets[p].next_task.store(0, std::memory_order_relaxed);
+            }
+            for (Impl::GroupLine& g : impl_->groups) {
+                g.gate.store(0, std::memory_order_relaxed);
+                g.down.store(0, std::memory_order_relaxed);
             }
         }
         for (int m = 0; m < n_missed; ++m) {
@@ -2168,6 +2376,46 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
     impl_->run_epoch();
 }
 
+bool ExpertPool::can_read_ahead() const noexcept { return !impl_->part_end.empty(); }
+
+void ExpertPool::read_ahead(const kernels::Expert& ex, const kernels::MoeShape& shape, std::size_t w13_stride_bytes,
+                            std::size_t w2_stride_bytes, std::span<const int32_t> experts) noexcept {
+    Impl& im = *impl_;
+    if (!can_read_ahead() || ex.w13 == nullptr || ex.w2 == nullptr || ex.w2_layout != kernels::ExpertLayout::row_major ||
+        ex.gate_up != kernels::GateUpLayout::split || !can_compute_expert_rows(ex, shape)) {
+        return;
+    }
+    const uint64_t number = im.ahead_count + 1;  // taken only when published: else the ring comes round to a slot still being read
+    Impl::AheadSlot& slot = im.ahead_slots[number % im.ahead_slots.size()];
+    constexpr auto relaxed = std::memory_order_relaxed;
+    int n = 0;
+    for (const int32_t e : experts) {
+        if (e < 0 || e >= shape.experts || n == Impl::k_max_ahead) continue;
+        bool is_new = true;
+        for (int i = 0; i < n; ++i) is_new = is_new && slot.ids[static_cast<std::size_t>(i)].load(relaxed) != e;
+        if (is_new) slot.ids[static_cast<std::size_t>(n++)].store(e, relaxed);
+    }
+    if (n == 0) return;
+    slot.w13.store(static_cast<const uint8_t*>(ex.w13), relaxed);
+    slot.w2.store(static_cast<const uint8_t*>(ex.w2), relaxed);
+    slot.w13_stride.store(w13_stride_bytes, relaxed);
+    slot.w2_stride.store(w2_stride_bytes, relaxed);
+    slot.w13_row.store(row_kind(ex.w13_format, true).spec.row_bytes(shape.hidden), relaxed);
+    slot.w2_row.store(row_kind(ex.w2_format, true).spec.row_bytes(shape.inter), relaxed);
+    slot.hidden.store(shape.hidden, relaxed);
+    slot.inter.store(shape.inter, relaxed);
+    slot.count.store(n, relaxed);
+    im.ahead_count = number;
+    im.wake_line.ahead.store(number, std::memory_order_seq_cst);
+}
+
+void ExpertPool::stop_reading_ahead() noexcept {
+    impl_->wake_line.ahead.store(0, std::memory_order_seq_cst);
+    for (Impl::ReaderLine& r : impl_->readers) {
+        while (r.is_reading.load(std::memory_order_seq_cst)) os::cpu_relax();
+    }
+}
+
 void ExpertPool::run_batch(const ExpertBatch& b) {
     if (b.rows <= 0 || b.experts.empty()) return;
     Impl& im = *impl_;
@@ -2198,7 +2446,11 @@ void ExpertPool::run_batch(const ExpertBatch& b) {
     }
     const int parts = im.part_count();
     if (im.batch_tickets.empty()) im.batch_tickets = std::vector<Impl::TicketLine>(static_cast<std::size_t>(parts));
-    const std::size_t x_bytes = static_cast<std::size_t>(b.rows) * static_cast<std::size_t>(b.shape.hidden) * sizeof(float);
+    const bool use_avx2 = im.forced_isa.value_or(CpuMoeIsa::avx2) != CpuMoeIsa::scalar && im.features.has_avx2 && im.features.has_fma;
+    im.batch_s16 = use_avx2;
+    const std::size_t x_bytes = static_cast<std::size_t>(b.rows) * im.batch_stride(b.shape.hidden);
+    const std::size_t s16_bytes = use_avx2 ? pairs * im.batch_stride(b.shape.inter) : 0u;
+    if (im.batch_act_s16.bytes < s16_bytes) im.batch_act_s16 = AlignedBuffer(s16_bytes);
     const std::size_t act_bytes = pairs * static_cast<std::size_t>(b.shape.inter) * sizeof(float);
     im.batch_x.resize(static_cast<std::size_t>(parts));
     for (AlignedBuffer& x : im.batch_x) {
@@ -2206,8 +2458,7 @@ void ExpertPool::run_batch(const ExpertBatch& b) {
     }
     if (im.batch_act.bytes < act_bytes) im.batch_act = AlignedBuffer(act_bytes);
     im.job_line.job = Impl::EpochJob{};
-    im.job_line.job.use_avx2_act = im.forced_isa.value_or(CpuMoeIsa::avx2) != CpuMoeIsa::scalar && im.features.has_avx2 &&
-                                   im.features.has_fma;
+    im.job_line.job.use_avx2_act = use_avx2;
     struct Done {
         Impl& im;
         ~Done() noexcept {
@@ -2216,8 +2467,10 @@ void ExpertPool::run_batch(const ExpertBatch& b) {
         }
     } done{im};
     im.batch = &b;
-    for (const auto round : {Impl::BatchRound::inputs, Impl::BatchRound::up, Impl::BatchRound::down}) {
+    for (const auto round : {Impl::BatchRound::inputs, Impl::BatchRound::up, Impl::BatchRound::middle, Impl::BatchRound::down}) {
+        if (round == Impl::BatchRound::middle && !im.batch_s16) continue;
         im.batch_round = round;
+        im.batch_next.store(0, std::memory_order_relaxed);
         for (Impl::TicketLine& t : im.batch_tickets) t.next_task.store(0, std::memory_order_relaxed);
         im.run_epoch();
         if (b.cancel != nullptr && b.cancel->load(std::memory_order_relaxed)) return;

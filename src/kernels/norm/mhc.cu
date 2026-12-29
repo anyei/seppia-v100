@@ -185,6 +185,95 @@ mhc_post_expand_kernel(const __nv_bfloat16* __restrict__ sub, const __nv_bfloat1
 }
 
 __global__ void __launch_bounds__(k_vec_threads)
+mhc_pre_collapse_carried_kernel(const __nv_bfloat16* __restrict__ res, const float* __restrict__ comb, const float* __restrict__ pre,
+                                __nv_bfloat16* __restrict__ out, int tokens, int hidden, int hc) {
+    const int tok = static_cast<int>(blockIdx.y), col = static_cast<int>(blockIdx.x) * k_vec_threads + static_cast<int>(threadIdx.x);
+    const int vec_n = hidden >> 3;
+    if (tok >= tokens || col >= vec_n) return;
+    const uint4* const x = reinterpret_cast<const uint4*>(res) + static_cast<std::size_t>(tok) * hc * vec_n + col;
+    float acc[8] = {};
+    for (int r = 0; r < hc; ++r) {
+        float w = 0.0f, xf[8];
+        for (int c = 0; c < hc; ++c) w = fmaf(pre[tok * hc + c], comb[(tok * hc + r) * hc + c], w);
+        unpack_bf16x8(x[static_cast<std::size_t>(r) * vec_n], xf);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] = fmaf(w, xf[j], acc[j]);
+    }
+    reinterpret_cast<uint4*>(out)[static_cast<std::size_t>(tok) * vec_n + col] =
+        make_uint4(pack_bf16x2(acc[0], acc[1]), pack_bf16x2(acc[2], acc[3]), pack_bf16x2(acc[4], acc[5]), pack_bf16x2(acc[6], acc[7]));
+}
+
+constexpr int k_expand_hc = 4, k_expand_max_hidden = 8192, k_expand_max_tokens = 32;
+
+__global__ void __launch_bounds__(k_vec_threads) mhc_expand_to_norm_kernel(const ExpandToNormArgs a) {
+    extern __shared__ uint4 sm_z[];  // the collapsed row
+    __shared__ float sm_red[k_vec_threads / 32];
+    const int tid = static_cast<int>(threadIdx.x), vec_n = a.hidden >> 3;
+    const std::size_t tok = blockIdx.x;
+    const float *post = a.post_mix + tok * k_expand_hc, *comb = a.comb + tok * k_expand_hc * k_expand_hc, *pre = a.pre_mix + tok * k_expand_hc;
+    const uint4* const res = static_cast<const uint4*>(a.res_bf16) + tok * k_expand_hc * vec_n;
+    uint4* const out = static_cast<uint4*>(a.out_bf16) + tok * k_expand_hc * vec_n;
+#pragma unroll 1
+    for (int v = tid; v < vec_n; v += k_vec_threads) {
+        const uint4 sub = static_cast<const uint4*>(a.sub_bf16)[tok * vec_n + v];
+        uint4 r4[k_expand_hc];
+#pragma unroll
+        for (int r = 0; r < k_expand_hc; ++r) r4[r] = res[r * vec_n + v];
+        float sf[8], z[8] = {};
+        unpack_bf16x8(sub, sf);
+        if (a.sub_f32 != nullptr) {
+            const float4* const p = reinterpret_cast<const float4*>(a.sub_f32 + tok * a.hidden) + 2 * v;
+            const float4 lo = p[0], hi = p[1];
+            float e[8];
+            unpack_bf16x8(make_uint4(pack_bf16x2(lo.x, lo.y), pack_bf16x2(lo.z, lo.w), pack_bf16x2(hi.x, hi.y), pack_bf16x2(hi.z, hi.w)), e);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) e[j] += sf[j];
+            unpack_bf16x8(make_uint4(pack_bf16x2(e[0], e[1]), pack_bf16x2(e[2], e[3]), pack_bf16x2(e[4], e[5]), pack_bf16x2(e[6], e[7])), sf);
+        }
+#pragma unroll 1
+        for (int c = 0; c < k_expand_hc; ++c) {
+            float acc[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[j] = post[c] * sf[j];
+#pragma unroll
+            for (int r = 0; r < k_expand_hc; ++r) {
+                const float w = comb[r * k_expand_hc + c];
+                float rf[8];
+                unpack_bf16x8(r4[r], rf);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[j] = fmaf(w, rf[j], acc[j]);
+            }
+            const uint4 o = make_uint4(pack_bf16x2(acc[0], acc[1]), pack_bf16x2(acc[2], acc[3]), pack_bf16x2(acc[4], acc[5]),
+                                       pack_bf16x2(acc[6], acc[7]));
+            out[c * vec_n + v] = o;
+            unpack_bf16x8(o, acc);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) z[j] = fmaf(pre[c], acc[j], z[j]);
+        }
+        sm_z[v] = make_uint4(pack_bf16x2(z[0], z[1]), pack_bf16x2(z[2], z[3]), pack_bf16x2(z[4], z[5]), pack_bf16x2(z[6], z[7]));
+    }
+    __syncthreads();
+    // The sums are split over the threads as in rms_norm: another split would round differently.
+    const auto* const zs = reinterpret_cast<const uint16_t*>(sm_z);
+    float ss = 0.0f;
+#pragma unroll 1
+    for (int c = tid; c < a.hidden; c += k_vec_threads) {
+        const float d = bf16_bits_to_f32(zs[c]);
+        ss = fmaf(d, d, ss);
+    }
+    const float inv = rsqrtf(block_reduce_sum_256(ss, sm_red) / static_cast<float>(a.hidden) + a.eps);
+#pragma unroll 1
+    for (int v = tid; v < vec_n; v += k_vec_threads) {
+        const float4 *const w = reinterpret_cast<const float4*>(a.norm_w) + 2 * v, w0 = w[0], w1 = w[1];
+        float z[8];
+        unpack_bf16x8(sm_z[v], z);
+        static_cast<uint4*>(a.norm_out_bf16)[tok * vec_n + v] =
+            make_uint4(pack_bf16x2(z[0] * inv * w0.x, z[1] * inv * w0.y), pack_bf16x2(z[2] * inv * w0.z, z[3] * inv * w0.w),
+                       pack_bf16x2(z[4] * inv * w1.x, z[5] * inv * w1.y), pack_bf16x2(z[6] * inv * w1.z, z[7] * inv * w1.w));
+    }
+}
+
+__global__ void __launch_bounds__(k_vec_threads)
 mhc_mean_streams_kernel(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ out,
                         int tokens, int hidden, int hc_count) {
     const int tok = static_cast<int>(blockIdx.y);
@@ -282,6 +371,30 @@ void post_expand(const void* sub_bf16, const void* res_bf16, const float* post_m
         case 4: launch(std::integral_constant<int, 4>{}); break;
         default: SEPPIA_CHECK(false, "mhc::post_expand: unsupported hc_count");
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool can_expand_to_norm(int tokens, int hidden, int hc_count) noexcept {
+    return tokens > 0 && tokens <= k_expand_max_tokens && hc_count == k_expand_hc && hidden > 0 && hidden <= k_expand_max_hidden &&
+           hidden % 8 == 0;
+}
+
+void expand_to_norm(const ExpandToNormArgs& a, Stream stream) {
+    SEPPIA_CHECK(can_expand_to_norm(a.tokens, a.hidden, k_expand_hc), "mhc::expand_to_norm: invalid dims");
+    SEPPIA_CHECK(a.sub_bf16 && a.res_bf16 && a.post_mix && a.comb && a.pre_mix && a.norm_w && a.out_bf16 && a.norm_out_bf16,
+                 "mhc::expand_to_norm: null pointer");
+    mhc_expand_to_norm_kernel<<<static_cast<unsigned>(a.tokens), k_vec_threads, static_cast<std::size_t>(a.hidden) * 2, stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void pre_collapse_carried(const void* res_bf16, const float* comb_f32, const float* pre_mix_f32, int tokens, int hidden, int hc_count,
+                          void* out_bf16, Stream stream) {
+    if (tokens == 0) return;
+    SEPPIA_CHECK(tokens > 0 && hc_count >= 1 && hc_count <= k_max_hc && hidden > 0 && hidden % 8 == 0, "mhc::pre_collapse_carried: invalid dims");
+    SEPPIA_CHECK(res_bf16 && comb_f32 && pre_mix_f32 && out_bf16, "mhc::pre_collapse_carried: null pointer");
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(hidden >> 3, k_vec_threads)), static_cast<unsigned>(tokens));
+    mhc_pre_collapse_carried_kernel<<<grid, k_vec_threads, 0, stream>>>(static_cast<const __nv_bfloat16*>(res_bf16), comb_f32, pre_mix_f32,
+                                                                        static_cast<__nv_bfloat16*>(out_bf16), tokens, hidden, hc_count);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -98,13 +98,17 @@ moe_ring_kernel(SpillRingArgs args, uint32_t zero_opaque) {
     }
     __syncthreads();
 
+    // Beside the ids: a look into the host's memory takes longer than they do.
+    if (tid == k_ring_threads - 1) sh_abort = (bell_load_acquire_sys(&args.bell_dev->abort) != 0u) ? 1u : 0u;
     uint32_t local_row_mask = 0u;
+    int32_t host_id = -1;
     for (int i = tid; i < total_pairs; i += k_ring_threads) {
         const int32_t e = pdl_load_dep_i32(args.ids_dev + i);
         const bool valid_e = (e >= 0 && e < args.experts);
         const int32_t slot = valid_e ? args.slot_table_dev[e] : -1;
         if (args.log_dst_dev != nullptr) args.log_dst_dev[i] = e;
         args.remapped_ids_dev[i] = slot;
+        if (i == tid) host_id = (valid_e && slot < 0) ? e : -1;
         if (valid_e && slot < 0) {
             local_row_mask |= (1u << static_cast<unsigned>(i / args.top_k));
         }
@@ -120,35 +124,43 @@ moe_ring_kernel(SpillRingArgs args, uint32_t zero_opaque) {
     }
 
     if (tid == 0) {
+        // Also when given up: the merge must not take the answer to the ticket before for its own.
         // Monotonic 30-bit seq_dev prevents stale merge_state_dev race on abort and wraparound.
         uint32_t next_seq = (*args.seq_dev + 1u) & 0x3FFFFFFFu;
         if (next_seq == 0u) next_seq = 1u;
         *args.seq_dev = next_seq;
         sh_ticket = next_seq;
-        sh_abort = (bell_load_acquire_sys(&args.bell_dev->abort) != 0u) ? 1u : 0u;
     }
-    __syncthreads();
-
-    if (sh_abort != 0u) {
+    if (sh_abort != 0u) {  // from here on the host's buffers are written: its threads may still read them for a layer given up
         pdl_launch_dependents();
         return;
     }
-
-    for (int i = tid; i < total_pairs; i += k_ring_threads) {
+    if (tid < total_pairs) sys_store_relaxed_i32(args.ids_host_dev + tid, host_id);
+    for (int i = tid + k_ring_threads; i < total_pairs; i += k_ring_threads) {
         const int32_t e = pdl_load_dep_i32(args.ids_dev + i);
-        const bool valid_e = (e >= 0 && e < args.experts);
-        const int32_t slot = valid_e ? args.slot_table_dev[e] : -1;
-        sys_store_relaxed_i32(args.ids_host_dev + i, (valid_e && slot < 0) ? e : -1);
+        sys_store_relaxed_i32(args.ids_host_dev + i, is_off_card(e, args.experts, args.slot_table_dev) ? e : -1);
     }
+    const bool is_vec = args.hidden % 8 == 0 && (reinterpret_cast<std::uintptr_t>(args.x_bf16_dev) & 15u) == 0u &&
+                        (reinterpret_cast<std::uintptr_t>(args.x_host_dev) & 15u) == 0u;
 
     for (int r = 0; r < args.rows; ++r) {
         if (((off_mask >> static_cast<unsigned>(r)) & 1u) == 0u) continue;
         const uint16_t* src = args.x_bf16_dev + static_cast<std::size_t>(r) * args.hidden;
         float* dst = args.x_host_dev + static_cast<std::size_t>(r) * args.hidden;
+        if (is_vec) {
+            // Neighbours write side by side: a store of a warp must fill whole packets on the bus. With gaps it took five times as long.
+            for (int v = tid; v < args.hidden / 4; v += k_ring_threads) {
+                const uint2 u = reinterpret_cast<const uint2*>(src)[v];
+                reinterpret_cast<float4*>(dst)[v] =
+                    make_float4(bf16_lo_to_f32(u.x), bf16_hi_to_f32(u.x), bf16_lo_to_f32(u.y), bf16_hi_to_f32(u.y));
+            }
+            continue;
+        }
         for (int ch = tid; ch < args.hidden; ch += k_ring_threads) {
             sys_store_relaxed_f32(dst + ch, bf16_bits_to_f32(pdl_load_gpu_relaxed_u16(src + ch)));
         }
     }
+    // The barrier puts all stores before thread 0's fence.
     __syncthreads();
 
     if (tid == 0) {
@@ -293,7 +305,26 @@ moe_merge_kernel(SpillMergeArgs args, int warm_ctas, int ch_tiles, std::size_t s
             args.out_f32_dev[static_cast<std::size_t>(target_pair) * args.hidden + ch] = w * val;
         } else {
             float add = 0.0f;
-            for (int k = 0; k < args.top_k; ++k) {
+            constexpr int k_ahead = 8;
+            if (args.top_k <= k_ahead) {  // all reads over the bus at once: one after the other costs a round trip each
+                const int p0 = target_row * args.top_k;
+                bool is_off[k_ahead];
+                float val[k_ahead], w[k_ahead];
+#pragma unroll
+                for (int k = 0; k < k_ahead; ++k) is_off[k] = k < args.top_k && is_off_card(args.ids_dev[p0 + k], args.experts, args.slot_table_dev);
+#pragma unroll
+                for (int k = 0; k < k_ahead; ++k) {
+                    if (is_off[k]) {
+                        val[k] = sys_load_relaxed_f32(args.out_host_dev + static_cast<std::size_t>(p0 + k) * args.hidden + ch);
+                        w[k] = args.wts_dev[p0 + k];
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < k_ahead; ++k) {
+                    if (is_off[k]) add = fmaf(w[k], val[k], add);
+                }
+            }
+            for (int k = args.top_k <= k_ahead ? args.top_k : 0; k < args.top_k; ++k) {
                 const int p = target_row * args.top_k + k;
                 const int32_t e = pdl_load_dep_i32(args.ids_dev + p);
                 if (is_off_card(e, args.experts, args.slot_table_dev)) {
@@ -448,6 +479,30 @@ void launch_spill_ring(const SpillRingArgs& args, Stream stream, bool enable_pdl
     const uint32_t zero_opaque = 0u;
     CUDA_CHECK(pdl_launch(moe_ring_kernel, dim3(1), dim3(k_ring_threads), 0, stream, enable_pdl,
                           args, zero_opaque));
+}
+
+namespace {
+
+__global__ void __launch_bounds__(k_guess_rows* k_guess_per_row) moe_guess_kernel(const SpillGuessArgs g) {
+    const int i = static_cast<int>(threadIdx.x);
+    if (i < g.rows * k_guess_per_row) {
+        const int32_t e = g.ids_dev[i];
+        sys_store_relaxed_i32(g.guess_dev->ids + i, is_off_card(e, g.experts, g.slot_table_dev) ? e : -1);
+    }
+    __syncthreads();
+    if (i != 0) return;
+    const uint32_t count = ++*g.count_dev;
+    __threadfence_system();
+    bell_store_release_sys(&g.guess_dev->ticket, count << 16 | static_cast<uint32_t>(g.layer) << 8 | static_cast<uint32_t>(g.rows));
+}
+
+}  // namespace
+
+void launch_spill_guess(const SpillGuessArgs& g, Stream stream) {
+    SEPPIA_CHECK(g.rows > 0 && g.rows <= k_guess_rows && g.layer >= 0 && g.layer < 256 && g.experts > 0, "moe::launch_spill_guess: bad shape");
+    SEPPIA_CHECK(g.slot_table_dev && g.ids_dev && g.count_dev && g.guess_dev, "moe::launch_spill_guess: null pointer");
+    moe_guess_kernel<<<1, k_guess_rows * k_guess_per_row, 0, stream>>>(g);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 namespace {

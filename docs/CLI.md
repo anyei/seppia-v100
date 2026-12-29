@@ -141,7 +141,7 @@ Shared engine flags controlling speculative decoding. `--drafter` and `--spec` a
 | `--draft-shortlist PATH`, `--drafter-shortlist` *(advanced)* | `SEPPIA_DRAFT_SHORTLIST` | — | Custom `uint32` draft vocabulary shortlist binary for `DSpark` |
 | `--draft-experts N`, `--drafter-experts` *(advanced)* | `SEPPIA_DRAFT_EXPERTS` | `0` (all) | Active expert subset for native drafter (`0` keeps all, or `[3, 128]`) |
 | `--draft-profile PATH`, `--drafter-profile` *(advanced)* | `SEPPIA_DRAFT_PROFILE` | — | Expert ID profile list for `--draft-experts` pruning |
-| `--min-confidence F`, `--drafter-min-confidence` *(advanced)* | `SEPPIA_MIN_CONFIDENCE` | `0.8` *(MTP default `0.65` unless explicit)* | Minimum draft token probability threshold in `[0, 1]` (`0` disables adaptive cutoff) |
+| `--min-confidence F`, `--drafter-min-confidence` *(advanced)* | `SEPPIA_MIN_CONFIDENCE` | `0.8` *(MTP default `0.65` unless explicit)* | Minimum draft token probability threshold in `[0, 1]` (`0` disables adaptive cutoff). DeepSeek with DSpark: least chance that a guessed word and all guesses before it are right, `0.45` unless explicit |
 | `--suffix-corpus PATH` | `SEPPIA_SUFFIX_CORPUS` | — | Tier-2 suffix corpus binary (`.bin`) built with `seppia suffix-build` (requires an active drafter; rejected with `--drafter none` or `--profile none`) |
 
 ---
@@ -534,7 +534,7 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_DRAFTER_PATH` | `--drafter-path` | Auto-discovered | External drafter checkpoint path |
 | `SEPPIA_DRAFT_SHORTLIST` | `--draft-shortlist` | — | Custom `uint32` draft shortlist binary for `DSpark` |
 | `SEPPIA_SUFFIX_CORPUS` | `--suffix-corpus` | — | Tier-2 suffix corpus `.bin` path (also inspected by `seppia doctor`) |
-| `SEPPIA_MIN_CONFIDENCE` | `--min-confidence` | `0.8` | Minimum draft token probability threshold in `[0, 1]` |
+| `SEPPIA_MIN_CONFIDENCE` | `--min-confidence` | `0.8` | Minimum draft token probability threshold in `[0, 1]`. DeepSeek with DSpark: least chance that a guessed word and all guesses before it are right, `0.45` unless explicit |
 | `SEPPIA_DRAFT_TOKENS` | `--draft-tokens` | `7` | Maximum speculative draft tokens per round in `[1, 16]` |
 | `SEPPIA_DFLASH2_VOCAB` | — | `0` (auto) | Integer override for `DFlash2` draft unembedding vocabulary rows (clamped to `[selector_top_k, valid_vocab]`) |
 | `SEPPIA_DFLASH2_HOST_CODEBOOKS` | — | `1` (on) | Boolean; place `DFlash2` selector codebooks in pinned host RAM via zero-copy UVA (`1` = host RAM with automatic VRAM fallback, `0` = VRAM) |

@@ -4,6 +4,7 @@
 #include "core/cuda_check.h"
 #include "core/perf.h"
 #include "kernels/attn/sparse_indexer.h"
+#include "models/deepseek/small_copies.h"
 
 #include <cuda_runtime.h>
 
@@ -148,30 +149,18 @@ void RuntimeState::save_draft_checkpoint(int start_pos, int count, Stream stream
     draft_ckpt.saved_compress_lens.resize(kv_sources.size());
     draft_ckpt.active = true;
 
-    const std::size_t win_row_b = kernels::attn::mla::window_row_bytes(kv_fmt);
-    auto* bak_base = static_cast<std::byte*>(draft_win_backup.data());
-    for (std::size_t l = 0; l < window_rings.size(); ++l) {
-        const auto* ring = static_cast<const std::byte*>(window_rings[l].data());
-        for (int i = 0; i < count; ++i) {
-            const int slot = (start_pos + i) % ring_slots;
-            std::byte* dst =
-                bak_base + (l * static_cast<std::size_t>(max_batch) + static_cast<std::size_t>(i)) *
-                               win_row_b;
-            CUDA_CHECK(cudaMemcpyAsync(dst, ring + static_cast<std::size_t>(slot) * win_row_b,
-                                       win_row_b, cudaMemcpyDeviceToDevice, stream));
-        }
-    }
-
+    dk::SmallCopies jobs({.backup = static_cast<std::byte*>(draft_win_backup.data()), .rows_per_layer = max_batch, .start_pos = start_pos, .first = 0,
+                          .last = count, .slots = ring_slots, .row_bytes = static_cast<int>(kernels::attn::mla::window_row_bytes(kv_fmt)), .restore = false},
+                         stream);
+    for (std::size_t l = 0; l < window_rings.size(); ++l) jobs.window(static_cast<int>(l), window_rings[l].data());
     for (std::size_t i = 0; i < kv_sources.size(); ++i) {
         auto& s = kv_sources[i];
         draft_ckpt.saved_compress_lens[i] = s.compress_len;
-        CUDA_CHECK(cudaMemcpyAsync(s.scratch_kv.data(), s.state_kv.data(), s.state_kv.bytes(),
-                                   cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(s.scratch_score.data(), s.state_score.data(),
-                                   s.state_score.bytes(), cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(s.scratch_valid.data(), s.state_valid.data(),
-                                   s.state_valid.bytes(), cudaMemcpyDeviceToDevice, stream));
+        jobs.copy(s.scratch_kv.data(), s.state_kv.data(), s.state_kv.bytes());
+        jobs.copy(s.scratch_score.data(), s.state_score.data(), s.state_score.bytes());
+        jobs.copy(s.scratch_valid.data(), s.state_valid.data(), s.state_valid.bytes());
     }
+    jobs.flush();
 }
 
 void RuntimeState::rollback_draft_checkpoint(int start_pos, int total_verified, int n_accepted,
@@ -183,59 +172,42 @@ void RuntimeState::rollback_draft_checkpoint(int start_pos, int total_verified, 
     draft_ckpt.active = false;
     if (n_accepted == total_verified) return;
 
-    const std::size_t win_row_b = kernels::attn::mla::window_row_bytes(kv_fmt);
-    const auto* bak_base = static_cast<const std::byte*>(draft_win_backup.data());
-    for (std::size_t l = 0; l < window_rings.size(); ++l) {
-        auto* ring = static_cast<std::byte*>(window_rings[l].data());
-        for (int i = n_accepted; i < total_verified; ++i) {
-            const int slot = (start_pos + i) % ring_slots;
-            const std::byte* src =
-                bak_base + (l * static_cast<std::size_t>(max_batch) + static_cast<std::size_t>(i)) *
-                               win_row_b;
-            CUDA_CHECK(cudaMemcpyAsync(ring + static_cast<std::size_t>(slot) * win_row_b, src,
-                                       win_row_b, cudaMemcpyDeviceToDevice, stream));
-        }
-    }
+    dk::SmallCopies jobs({.backup = static_cast<std::byte*>(draft_win_backup.data()), .rows_per_layer = max_batch, .start_pos = start_pos, .first = n_accepted,
+                          .last = total_verified, .slots = ring_slots, .row_bytes = static_cast<int>(kernels::attn::mla::window_row_bytes(kv_fmt)), .restore = true},
+                         stream);
+    for (std::size_t l = 0; l < window_rings.size(); ++l) jobs.window(static_cast<int>(l), window_rings[l].data());
 
-    static constexpr int32_t k_valid_one = 1;
     const std::size_t dim_bytes = static_cast<std::size_t>(cfg.head_dim) * sizeof(float);
     for (std::size_t i = 0; i < kv_sources.size(); ++i) {
         auto& s = kv_sources[i];
         const int saved_len = draft_ckpt.saved_compress_lens[i];
         if (s.ratio == 1) {
             s.compress_len = saved_len + n_accepted;
-            CUDA_CHECK(cudaMemsetAsync(s.state_valid.data(), 0, sizeof(int32_t), stream));
+            jobs.fill(s.state_valid.data(), 0);
         } else {
             const int prev_valid = start_pos & 1;
             s.compress_len = saved_len + (prev_valid + n_accepted) / 2;
             const int new_valid = (prev_valid + n_accepted) & 1;
             if (new_valid == 0) {
-                CUDA_CHECK(cudaMemsetAsync(s.state_valid.data(), 0, sizeof(int32_t), stream));
+                jobs.fill(s.state_valid.data(), 0);
             } else if (n_accepted == 0) {
-                CUDA_CHECK(cudaMemcpyAsync(s.state_kv.data(), s.scratch_kv.data(), dim_bytes,
-                                           cudaMemcpyDeviceToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(s.state_score.data(), s.scratch_score.data(), dim_bytes,
-                                           cudaMemcpyDeviceToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(s.state_valid.data(), s.scratch_valid.data(),
-                                           sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
+                jobs.copy(s.state_kv.data(), s.scratch_kv.data(), dim_bytes);
+                jobs.copy(s.state_score.data(), s.scratch_score.data(), dim_bytes);
+                jobs.copy(s.state_valid.data(), s.scratch_valid.data(), sizeof(int32_t));
             } else {
                 const std::size_t tok_off =
                     static_cast<std::size_t>(n_accepted - 1) * static_cast<std::size_t>(cfg.head_dim);
                 const auto* hk = static_cast<const float*>(s.verify_hist_kv.data()) + tok_off;
                 const auto* hs = static_cast<const float*>(s.verify_hist_score.data()) + tok_off;
-                CUDA_CHECK(cudaMemcpyAsync(s.state_kv.data(), hk, dim_bytes,
-                                           cudaMemcpyDeviceToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(s.state_score.data(), hs, dim_bytes,
-                                           cudaMemcpyDeviceToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(s.state_valid.data(), &k_valid_one, sizeof(int32_t),
-                                           cudaMemcpyHostToDevice, stream));
+                jobs.copy(s.state_kv.data(), hk, dim_bytes);
+                jobs.copy(s.state_score.data(), hs, dim_bytes);
+                jobs.fill(s.state_valid.data(), 1);
             }
         }
-        CUDA_CHECK(cudaMemcpyAsync(s.compress_len_dev.data(), &s.compress_len, sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(s.post_compress_len_dev.data(), &s.compress_len, sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream));
+        jobs.fill(s.compress_len_dev.data(), s.compress_len);
+        jobs.fill(s.post_compress_len_dev.data(), s.compress_len);
     }
+    jobs.flush();
 
     recent_tokens = draft_ckpt.saved_recent_tokens;
     pos = start_pos + n_accepted;

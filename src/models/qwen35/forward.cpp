@@ -1100,7 +1100,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
                 weights_->spill_moe->record_layer_merge(
                     mw.spill_index, wave, top_idx.data + k_off, top_wts.data + k_off,
                     moe_acc.data + x_off, false, is_last_wave ? next_ptr : nullptr,
-                    is_last_wave ? next_bytes : 0, c.stream, use_pdl, is_last_wave);
+                    is_last_wave ? next_bytes : 0, c.stream, use_pdl);
             }
         } else if (can_s8tc) {
             moe_slots_f32 = kernels::moe::up_down_s8tc_slots(

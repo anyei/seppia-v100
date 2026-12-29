@@ -2,6 +2,7 @@
 
 #include "core/graph.h"
 #include "kernels/norm/mhc.h"
+#include "kernels/norm/norm.h"
 
 #include "core/cuda_check.h"
 
@@ -264,6 +265,60 @@ void test_mhc_oracles_and_mutations(GpuContext& ctx, bool fast) {
     ctx.sync();
 
     const auto got_post_out = post_out_dev.download();
+    {   // One kernel for expand, collapse and norm: the same bits as one by one, with and without the experts' part to add.
+        const std::size_t cells = static_cast<std::size_t>(tokens) * hidden;
+        std::vector<float> f32(cells), weight(static_cast<std::size_t>(hidden));
+        for (float& v : f32) v = static_cast<float>(rng.normal());
+        for (float& v : weight) v = static_cast<float>(1.0 + 0.3 * rng.normal());
+        DeviceArray<float> f32_dev(f32), weight_dev(weight);
+        DeviceArray<uint16_t> sum_dev(cells), out_a(cells * hc), out_b(cells * hc), col(cells), norm_a(cells), norm_b(cells);
+        const auto bf16 = [](DeviceArray<uint16_t>& a) { return reinterpret_cast<__nv_bfloat16*>(a.get()); };
+        SEPPIA_TEST_CHECK(mhc::can_expand_to_norm(tokens, hidden, hc));
+        for (const bool with_f32 : {false, true}) {
+            uint16_t* sub = sub_dev.get();
+            if (with_f32) {
+                kernels::norm::f32_to_bf16(f32_dev.get(), bf16(sum_dev), cells, ctx.stream.get());
+                kernels::norm::add_inplace(bf16(sum_dev), bf16(sub_dev), cells, ctx.stream.get());
+                sub = sum_dev.get();
+            }
+            mhc::post_expand(sub, x_dev.get(), post_dev.get(), asym_comb_dev.get(), tokens, hidden, hc, out_a.get(), ctx.stream.get());
+            mhc::pre_collapse(out_a.get(), pre_dev.get(), tokens, hidden, hc, col.get(), ctx.stream.get());
+            kernels::norm::rms_norm(bf16(col), weight_dev.get(), tokens, hidden, 1e-6f, bf16(norm_a), ctx.stream.get());
+            mhc::expand_to_norm({.sub_f32 = with_f32 ? f32_dev.get() : nullptr, .sub_bf16 = sub_dev.get(), .res_bf16 = x_dev.get(),
+                                 .post_mix = post_dev.get(), .comb = asym_comb_dev.get(), .pre_mix = pre_dev.get(), .norm_w = weight_dev.get(),
+                                 .out_bf16 = out_b.get(), .norm_out_bf16 = norm_b.get(), .eps = 1e-6f, .tokens = tokens, .hidden = hidden},
+                                ctx.stream.get());
+            ctx.sync();
+            SEPPIA_TEST_CHECK(out_a.download() == out_b.download());
+            SEPPIA_TEST_CHECK(norm_a.download() == norm_b.download());
+        }
+    }
+    {   // What the next half sees of the streams alone: collapse(expand) without `sub`.
+        DeviceArray<uint16_t> carried(static_cast<std::size_t>(tokens) * hidden);
+        mhc::pre_collapse_carried(x_dev.get(), asym_comb_dev.get(), pre_dev.get(), tokens, hidden, hc, carried.get(), ctx.stream.get());
+        ctx.sync();
+        const auto got = carried.download();
+        double err = 0.0, err_transposed = 0.0;
+        for (int t = 0; t < tokens; ++t) {
+            for (int d = 0; d < hidden; ++d) {
+                double ref = 0.0, ref_t = 0.0;
+                for (int r = 0; r < hc; ++r) {
+                    const double x = x_f32[static_cast<std::size_t>((t * hc + r) * hidden + d)];
+                    for (int c = 0; c < hc; ++c) {
+                        const double pre = got_pre[static_cast<std::size_t>(t * hc + c)];
+                        ref += pre * asym_comb[static_cast<std::size_t>(t * 16 + r * hc + c)] * x;
+                        ref_t += pre * asym_comb[static_cast<std::size_t>(t * 16 + c * hc + r)] * x;
+                    }
+                }
+                const double v = bf16_to_f32(got[static_cast<std::size_t>(t * hidden + d)]);
+                err = std::max(err, std::abs(v - ref));
+                err_transposed = std::max(err_transposed, std::abs(v - ref_t));
+            }
+        }
+        std::printf("  carried: error %.2e, with swapped mixes %.2e\n", err, err_transposed);
+        SEPPIA_TEST_CHECK(err < 2e-2);
+        SEPPIA_TEST_CHECK(err_transposed > 5.0 * err);
+    }
     double err_right = 0.0;
     double err_transposed = 0.0;
     for (int t = 0; t < tokens; ++t) {

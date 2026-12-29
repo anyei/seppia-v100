@@ -741,6 +741,31 @@ void test_split_tiles_by_slot_map(const GpuContext& ctx) {
     SEPPIA_TEST_EQ(misses[2].expert, 13);
 }
 
+void test_guess(const GpuContext& ctx) {
+    const int experts = 64, layer = 7;
+    std::vector<int32_t> table(experts, -1);
+    for (int e = 0; e < experts; e += 3) table[static_cast<std::size_t>(e)] = e / 3;
+    DeviceArray<int32_t> d_table(table);
+    DeviceArray<uint32_t> d_count(std::vector<uint32_t>{0u});
+    cuda::MappedHost mapped(sizeof(kmoe::MoeGuess));
+    std::memset(mapped.data(), 0, sizeof(kmoe::MoeGuess));
+    const auto* const host = reinterpret_cast<const kmoe::MoeGuess*>(mapped.data());
+    LockGen gen(91);
+    uint32_t count = 0;
+    for (const int rows : {1, 3, kmoe::k_guess_rows}) {
+        std::vector<int32_t> ids(static_cast<std::size_t>(rows * kmoe::k_guess_per_row));
+        for (int32_t& e : ids) e = static_cast<int32_t>(gen.next() % experts);
+        DeviceArray<int32_t> d_ids(ids);
+        kmoe::launch_spill_guess({.layer = layer, .rows = rows, .experts = experts, .slot_table_dev = d_table.get(), .ids_dev = d_ids.get(),
+                                  .count_dev = d_count.get(), .guess_dev = reinterpret_cast<kmoe::MoeGuess*>(mapped.device_ptr())},
+                                 ctx.stream.get());
+        ctx.sync();
+        ++count;
+        SEPPIA_TEST_EQ(host->ticket, count << 16 | static_cast<uint32_t>(layer) << 8 | static_cast<uint32_t>(rows));
+        for (std::size_t i = 0; i < ids.size(); ++i) SEPPIA_TEST_EQ(host->ids[i], ids[i] % 3 == 0 ? -1 : ids[i]);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -756,5 +781,6 @@ int main(int argc, char** argv) {
         test_cpu_vs_gpu_mxfp4_parity_and_100pct_miss(ctx);
         test_per_slot_abort_graph_and_warmer(ctx, fast_mode);
         test_split_tiles_by_slot_map(ctx);
+        test_guess(ctx);
     });
 }

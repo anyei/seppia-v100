@@ -3,6 +3,7 @@
 #include "core/os.h"
 
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -84,6 +85,8 @@ class HostTable {
 
     void gather_rows_raw(std::span<const int32_t> row_ids, std::byte* dst) const;
     void gather_rows_u64(std::span<const uint64_t> row_ids, std::byte* dst) const;
+    // Reads one block past every cache, to keep the disk from falling asleep.
+    void touch_disk() const noexcept;
 
   private:
     struct Shard {
@@ -122,6 +125,9 @@ struct HostTablePrefetchJob {
     std::function<void()> after_gather;
 };
 
+// The tables of the jobs must live until the worker was drained, cancelled or shut down.
+// After a job on a table that is read past the caches, its disk is kept awake for a while (first file of the last job's table only).
+// Reads without a job do not start or extend that: Qwen4 writing with its table on disk does not have it.
 class HostTablePrefetchWorker {
   public:
     HostTablePrefetchWorker() = default;
@@ -144,6 +150,9 @@ class HostTablePrefetchWorker {
 
     void run_loop() noexcept;
     void drop_pending_unlocked() noexcept;
+    bool is_idle_locked() const noexcept {
+        return completed_seq_[0] == submitted_seq_[0] && completed_seq_[1] == submitted_seq_[1] && !is_touching_;
+    }
 
     std::thread thread_;
     std::mutex mu_;
@@ -153,6 +162,9 @@ class HostTablePrefetchWorker {
     std::array<uint64_t, 2> submitted_seq_{0, 0};
     std::array<uint64_t, 2> completed_seq_{0, 0};
     uint64_t next_seq_ = 0;
+    const HostTable* awake_table_ = nullptr;  // its disk is kept awake until awake_until_
+    std::chrono::steady_clock::time_point awake_until_{};
+    bool is_touching_ = false;
     bool stop_ = false;
     std::exception_ptr err_;
 };

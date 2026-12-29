@@ -6,9 +6,11 @@
 #include "models/deepseek/arch.h"
 #include "models/deepseek/dspark.h"
 #include "models/deepseek/load.h"
+#include "models/deepseek/small_copies.h"
 #include "models/deepseek/state.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +24,62 @@ using namespace seppia::models::deepseek;
 using namespace seppia::test::l0;
 
 namespace {
+
+// Sizes that do not fill a block or a warp, against sums in fp64; and guesses that nobody wants any more.
+void test_pick_sizes_and_stops(GpuContext& ctx) {
+    Rng rng(7002ULL);
+    const auto bf = [](DeviceArray<uint16_t>& a) { return reinterpret_cast<__nv_bfloat16*>(a.get()); };
+    for (const int rank : {8, 128, 256, 264, 512}) {
+        for (const int vocab : {31, 257, 1000, 5120}) {
+            const auto v_z = static_cast<std::size_t>(vocab), r_z = static_cast<std::size_t>(rank);
+            std::vector<uint16_t> w2(v_z * r_z), feat(r_z);
+            std::vector<float> logits(v_z + 1);
+            for (auto& x : w2) x = f32_to_bf16(static_cast<float>(rng.normal() * 0.3));
+            for (auto& x : feat) x = f32_to_bf16(static_cast<float>(rng.normal() * 0.3));
+            for (auto& x : logits) x = static_cast<float>(rng.normal());
+            DeviceArray<uint16_t> w2_dev(w2), feat_dev(feat);
+            DeviceArray<float> l_dev(logits), chance(std::vector<float>{0.5f});
+            DeviceArray<uint8_t> best(dk::pick_scratch_bytes(vocab));
+            DeviceArray<int32_t> tok(std::vector<int32_t>{-7});
+            const auto pick = [&](float least) {
+                dk::markov_pick(l_dev.get(), bf(feat_dev), bf(w2_dev), vocab, rank, 0.0f, 1, 3, chance.get(), least,
+                                reinterpret_cast<float2*>(best.get()), tok.get(), ctx.stream.get());
+                ctx.sync();
+            };
+            pick(0.51f);
+            SEPPIA_TEST_CHECK(l_dev.download() == logits && tok.download()[0] == -7);
+            pick(0.5f);
+            const auto got = l_dev.download();
+            std::size_t want = 0;
+            for (std::size_t v = 0; v < v_z; ++v) {
+                double dot = logits[v];
+                for (std::size_t r = 0; r < r_z; ++r) dot += static_cast<double>(bf16_to_f32(w2[v * r_z + r])) * bf16_to_f32(feat[r]);
+                SEPPIA_TEST_CHECK(std::abs(got[v] - dot) < 2e-5 * std::sqrt(static_cast<double>(rank)));
+                if (got[v] > got[want]) want = v;
+            }
+            SEPPIA_TEST_CHECK(got[v_z] == logits[v_z]);  // nothing written behind the last word
+            SEPPIA_TEST_EQ(tok.download()[0], static_cast<int32_t>(want));
+        }
+    }
+    // Four words rated one after the other: the chances multiply, and behind the first small one all are 0.
+    constexpr int hidden = 5120, rank = 256;
+    std::vector<uint16_t> state(4u * hidden), feat(rank, 0);
+    for (std::size_t i = 0; i < state.size(); ++i) state[i] = f32_to_bf16(i % hidden == 0 ? std::array{2.0f, 1.0f, -0.5f, 3.0f}[i / hidden] : 0.0f);
+    std::vector<float> w(hidden + rank, 0.0f);
+    w[0] = 1.0f;
+    DeviceArray<uint16_t> state_dev(state), feat_dev(feat);
+    DeviceArray<float> w_dev(w), conf(std::vector<float>(4, 9.0f)), chance(std::vector<float>(4, 9.0f));
+    for (int r = 0; r < 4; ++r) {
+        dk::rate_guess(bf(state_dev) + r * hidden, bf(feat_dev), w_dev.get(), hidden, rank, r == 0, 0.5f, conf.get() + r, chance.get() + r,
+                       ctx.stream.get());
+    }
+    ctx.sync();
+    const auto c = conf.download(), p = chance.download();
+    const auto sure = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+    SEPPIA_TEST_CHECK(std::abs(p[0] - sure(2.0)) < 1e-5 && std::abs(p[1] - sure(2.0) * sure(1.0)) < 1e-5);
+    SEPPIA_TEST_CHECK(std::abs(c[2] - sure(-0.5)) < 1e-5 && std::abs(p[2] - sure(2.0) * sure(1.0) * sure(-0.5)) < 1e-5);
+    SEPPIA_TEST_CHECK(c[3] == 0.0f && p[3] == 0.0f);
+}
 
 void test_markov_conf_and_gumbel(GpuContext& ctx, bool fast) {
     const int vocab = fast ? 1024 : 8192;
@@ -47,8 +105,9 @@ void test_markov_conf_and_gumbel(GpuContext& ctx, bool fast) {
     DeviceArray<uint8_t> best_dev(dk::pick_scratch_bytes(vocab));
     DeviceArray<int32_t> tok_dev(1u);
     const auto pick = [&](float* l, const int32_t* prev, float temperature) {
-        dk::markov_pick(l, prev, reinterpret_cast<const __nv_bfloat16*>(w1_dev.get()), reinterpret_cast<const __nv_bfloat16*>(w2_dev.get()),
-                        vocab, rank, reinterpret_cast<__nv_bfloat16*>(feat_dev.get()), temperature, 9999ULL, 10,
+        auto* const feat = reinterpret_cast<__nv_bfloat16*>(feat_dev.get());
+        dk::markov_feature(prev, reinterpret_cast<const __nv_bfloat16*>(w1_dev.get()), vocab, rank, nullptr, 0.0f, feat, ctx.stream.get());
+        dk::markov_pick(l, feat, reinterpret_cast<const __nv_bfloat16*>(w2_dev.get()), vocab, rank, temperature, 9999ULL, 10, nullptr, 0.0f,
                         reinterpret_cast<float2*>(best_dev.get()), tok_dev.get(), ctx.stream.get());
         ctx.sync();
     };
@@ -56,7 +115,7 @@ void test_markov_conf_and_gumbel(GpuContext& ctx, bool fast) {
     ctx.sync();
     const auto got_logits = logits_dev.download();
     double max_m_err = 0.0;
-    for (int v = 0; v < std::min(vocab, 64); ++v) {
+    for (int v = 0; v < vocab; ++v) {
         double dot = 0.0;
         for (int r = 0; r < rank; ++r) {
             dot += static_cast<double>(bf16_to_f32(w2[static_cast<std::size_t>(v) * rank + r])) *
@@ -155,7 +214,7 @@ void test_markov_conf_and_gumbel(GpuContext& ctx, bool fast) {
         DeviceArray<uint8_t> best_dev(dk::pick_scratch_bytes(v_n));
         DeviceArray<int32_t> tok_dev(static_cast<std::size_t>(draws));
         for (int d = 0; d < draws; ++d) {  // half of them differ in the seed, half in the place
-            dk::markov_pick(l_dev.get(), nullptr, nullptr, nullptr, v_n, 0, nullptr, temp, d % 2 ? 77u : 1000u + d, d % 2 ? d : 5,
+            dk::markov_pick(l_dev.get(), nullptr, nullptr, v_n, 0, temp, d % 2 ? 77u : 1000u + d, d % 2 ? d : 5, nullptr, 0.0f,
                             reinterpret_cast<float2*>(best_dev.get()), tok_dev.get() + d, ctx.stream.get());
         }
         ctx.sync();
@@ -180,6 +239,56 @@ void test_markov_conf_and_gumbel(GpuContext& ctx, bool fast) {
         const auto after = l_dev.download();
         for (std::size_t v = 0; v < l.size(); ++v) SEPPIA_TEST_CHECK(after[v] == l[v] || (v == 10 && std::isnan(after[v])));
     }
+}
+
+// Saved and restored rows of many rings, over the end of a ring, more jobs than one launch takes; nothing else is touched.
+void test_small_copies(GpuContext& ctx) {
+    constexpr std::size_t k_layers = 70, k_slots = 12, k_cap = 8, k_start = 1000, k_n = 5;
+    const auto stream = ctx.stream.get();
+    for (const std::size_t row : {256u, 132u}) {  // words of 1,024 and 528 bytes
+        std::vector<int32_t> ring_h(k_layers * k_slots * row);
+        for (std::size_t i = 0; i < ring_h.size(); ++i) ring_h[i] = static_cast<int32_t>(i * 2654435761u);
+        DeviceArray<int32_t> rings(ring_h), kept(std::vector<int32_t>(k_layers * k_cap * row, -1));
+        const auto at = [&](std::size_t l, std::size_t i, std::size_t w) { return (l * k_slots + (k_start + i) % k_slots) * row + w; };
+        const auto run = [&](bool restore, int first) {
+            dk::SmallCopies jobs({.backup = reinterpret_cast<std::byte*>(kept.get()), .rows_per_layer = k_cap, .start_pos = k_start, .first = first, .last = k_n,
+                                  .slots = k_slots, .row_bytes = static_cast<int>(row * 4), .restore = restore}, stream);
+            for (std::size_t l = 0; l < k_layers; ++l) jobs.window(static_cast<int>(l), rings.get() + l * k_slots * row);
+            jobs.flush();
+            ctx.sync();
+        };
+        run(false, 0);
+        const auto k = kept.download();
+        CUDA_CHECK(cudaMemset(rings.get(), 0, ring_h.size() * 4));
+        run(true, 2);
+        const auto r = rings.download();
+        bool is_saved = true, is_back = true;
+        for (std::size_t l = 0; l < k_layers; ++l) {
+            for (std::size_t w = 0; w < row; ++w) {
+                for (std::size_t i = 0; i < k_cap; ++i) is_saved &= k[(l * k_cap + i) * row + w] == (i < k_n ? ring_h[at(l, i, w)] : -1);
+                for (std::size_t i = 0; i < k_slots; ++i) is_back &= r[at(l, i, w)] == (i >= 2 && i < k_n ? ring_h[at(l, i, w)] : 0);
+            }
+        }
+        SEPPIA_TEST_CHECK(is_saved);
+        SEPPIA_TEST_CHECK(is_back);
+    }
+    std::vector<int32_t> from(30u * 700u);
+    for (std::size_t i = 0; i < from.size(); ++i) from[i] = static_cast<int32_t>(i + 1);
+    DeviceArray<int32_t> src(from), dst(std::vector<int32_t>(from.size(), 0)), one(std::vector<int32_t>(30, 0));
+    dk::SmallCopies jobs({}, stream);
+    for (std::size_t i = 0; i < 30; ++i) {
+        jobs.copy(dst.get() + i * 700, src.get() + i * 700, (i == 3 ? 1u : 699u) * 4u);
+        jobs.fill(one.get() + i, static_cast<int32_t>(i) + 5);
+    }
+    jobs.flush();
+    ctx.sync();
+    const auto d = dst.download(), f = one.download();
+    bool is_right = true;
+    for (std::size_t i = 0; i < 30; ++i) {
+        is_right &= f[i] == static_cast<int32_t>(i) + 5;
+        for (std::size_t w = 0; w < 700; ++w) is_right &= d[i * 700 + w] == (w < (i == 3 ? 1u : 699u) ? from[i * 700 + w] : 0);
+    }
+    SEPPIA_TEST_CHECK(is_right);
 }
 
 void test_compress_rollback_and_remap(GpuContext& ctx) {
@@ -313,6 +422,8 @@ int main(int argc, char** argv) {
     GpuContext ctx;
     VramScope vram;
     test_markov_conf_and_gumbel(ctx, fast);
+    test_pick_sizes_and_stops(ctx);
+    test_small_copies(ctx);
     test_compress_rollback_and_remap(ctx);
     test_r6b_graph_key_source_mask();
     test_wake_moves_inner_pointers(ctx);

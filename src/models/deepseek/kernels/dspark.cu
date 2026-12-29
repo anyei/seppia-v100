@@ -37,10 +37,14 @@ fill_block_tokens_kernel(const int32_t* __restrict__ anchor_dev, int32_t noise_t
     out_tokens[tid] = (tid == 0) ? *anchor_dev : noise_token;
 }
 
+// The chance that all guesses up to this word are right is known and too small: nobody will look at the word.
+__device__ __forceinline__ bool is_unwanted(const float* chance, float least) { return chance != nullptr && !(*chance >= least); }
+
 __global__ void __launch_bounds__(256)
 copy_markov_feat_kernel(const int32_t* __restrict__ prev_tok_dev,
                         const __nv_bfloat16* __restrict__ w1_bf16, int vocab, int rank,
-                        __nv_bfloat16* __restrict__ out_feat) {
+                        const float* __restrict__ chance, float least, __nv_bfloat16* __restrict__ out_feat) {
+    if (is_unwanted(chance, least)) return;
     const int d = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (d >= rank) return;
     const int32_t tok = *prev_tok_dev;
@@ -51,35 +55,59 @@ copy_markov_feat_kernel(const int32_t* __restrict__ prev_tok_dev,
     }
 }
 
-// logits += w2 * feature, sixteen bytes of a row at a time. Each block leaves its best value and word: of the logits
+// logits += w2 * feature. A warp reads 512 bytes of a row of w2 with one load, sixteen per lane, and has 32 rows on the way at once; their
+// sums are then folded so that each lane ends with the row of its own number. Each block leaves its best value and word: of the logits
 // themselves, or (Draw) of logits / temperature + Gumbel noise, whose best word is a draw from softmax(logits / temperature).
 template <bool Draw>
 __global__ void __launch_bounds__(256)
 markov_pick_kernel(float* __restrict__ logits, const __nv_bfloat16* __restrict__ feat,
                    const __nv_bfloat16* __restrict__ w2_bf16, int vocab, int rank, float temperature, uint64_t seed, int pos,
-                   float2* __restrict__ block_best) {
-    __shared__ float s_feat[512];
+                   const float* __restrict__ chance, float least, float2* __restrict__ block_best) {
+    if (is_unwanted(chance, least)) return;
     __shared__ float2 s_best[8];
     const int tid = static_cast<int>(threadIdx.x);
-    for (int d = tid; d < rank; d += 256) {
-        s_feat[d] = __bfloat162float(feat[d]);
-    }
-    __syncthreads();
-
-    const int row = static_cast<int>(blockIdx.x) * 256 + tid;
-    float best = -CUDART_INF_F;
-    if (row < vocab) {
-        const auto* const w = reinterpret_cast<const uint4*>(w2_bf16 + static_cast<std::size_t>(row) * rank);
-        float acc = 0.0f;
-        for (int q = 0; q < rank / 8; ++q) {
-            const uint4 v = __ldg(w + q);
-            const uint32_t word[4] = {v.x, v.y, v.z, v.w};
+    const int row = static_cast<int>(blockIdx.x) * 256 + tid, first = row & ~31;
+    float acc = 0.0f;
+    for (int at = (tid & 31) * 8, end = (rank + 255) / 256; end > 0; --end, at += 256) {
+        float f[8], sum[32];
+        const bool is_in = at < rank;
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                acc = fmaf(__uint_as_float(word[k] << 16), s_feat[q * 8 + 2 * k], acc);
-                acc = fmaf(__uint_as_float(word[k] & 0xFFFF0000u), s_feat[q * 8 + 2 * k + 1], acc);
+        for (int k = 0; k < 8; ++k) f[k] = is_in ? __bfloat162float(feat[at + k]) : 0.0f;
+#pragma unroll 1
+        for (int half = 0; half < 32; half += 16) {
+            uint4 v[16];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                v[i] = is_in && first + half + i < vocab
+                           ? __ldg(reinterpret_cast<const uint4*>(w2_bf16 + static_cast<std::size_t>(first + half + i) * rank + at))
+                           : make_uint4(0u, 0u, 0u, 0u);
+            }
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const uint32_t word[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+                float t = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    t = fmaf(__uint_as_float(word[k] << 16), f[2 * k], t);
+                    t = fmaf(__uint_as_float(word[k] & 0xFFFF0000u), f[2 * k + 1], t);
+                }
+                sum[half + i] = t;
             }
         }
+        // Halves the number of rows each time: a lane keeps the half its number belongs to and gives the other one away.
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            const bool is_upper = (tid & d) != 0;
+#pragma unroll
+            for (int i = 0; i < d; ++i) {
+                const float mine = is_upper ? sum[i + d] : sum[i], other = is_upper ? sum[i] : sum[i + d];
+                sum[i] = mine + __shfl_xor_sync(0xFFFFFFFFu, other, d);
+            }
+        }
+        acc += sum[0];
+    }
+    float best = -CUDART_INF_F;
+    if (row < vocab) {
         acc += logits[row];
         logits[row] = acc;
         if (!isnan(acc)) best = Draw ? acc / temperature + gumbel(seed, static_cast<uint64_t>(pos), static_cast<uint64_t>(row)) : acc;
@@ -102,7 +130,9 @@ markov_pick_kernel(float* __restrict__ logits, const __nv_bfloat16* __restrict__
 }
 
 __global__ void __launch_bounds__(256)
-pick_best_kernel(const float2* __restrict__ block_best, int blocks, int32_t* __restrict__ out_tok) {
+pick_best_kernel(const float2* __restrict__ block_best, int blocks, const float* __restrict__ chance, float least,
+                 int32_t* __restrict__ out_tok) {
+    if (is_unwanted(chance, least)) return;
     __shared__ float2 s_best[256];
     const int tid = static_cast<int>(threadIdx.x);
     float2 b = make_float2(-CUDART_INF_F, __int_as_float(0));
@@ -125,9 +155,14 @@ __global__ void __launch_bounds__(256)
 eval_conf_pre_norm_kernel(const __nv_bfloat16* __restrict__ hcout,
                           const __nv_bfloat16* __restrict__ markov_feat,
                           const float* __restrict__ conf_w, int hidden, int markov_dim,
-                          int n_out, float* __restrict__ out_conf) {
+                          int n_out, float* __restrict__ out_conf, bool has_chances, bool is_first, float least,
+                          float* __restrict__ out_chance) {
     const int r = static_cast<int>(blockIdx.x);
     if (r >= n_out) return;
+    if (has_chances && !is_first && !(out_chance[-1] >= least)) {
+        if (threadIdx.x == 0) *out_conf = *out_chance = 0.0f;
+        return;
+    }
     __shared__ float sm[8];
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -158,7 +193,9 @@ eval_conf_pre_norm_kernel(const __nv_bfloat16* __restrict__ hcout,
             tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
         }
         if (lane == 0) {
-            out_conf[r] = 1.0f / (1.0f + expf(-tot));
+            const float conf = 1.0f / (1.0f + expf(-tot));
+            out_conf[r] = conf;
+            if (has_chances) *out_chance = is_first ? conf : out_chance[-1] * conf;
         }
     }
 }
@@ -183,21 +220,23 @@ void fill_block_tokens(const int32_t* anchor_dev, int32_t noise_token, int block
     CUDA_CHECK(cudaGetLastError());
 }
 
-void markov_pick(float* logits_f32, const int32_t* prev_tok_dev, const __nv_bfloat16* w1_bf16, const __nv_bfloat16* w2_bf16, int vocab,
-                 int rank, __nv_bfloat16* out_feat_bf16, float temperature, uint64_t seed, int pos, float2* block_best,
-                 int32_t* out_tok_dev, Stream stream) {
-    const bool has_markov = w1_bf16 != nullptr && w2_bf16 != nullptr;
+void markov_feature(const int32_t* prev_tok_dev, const __nv_bfloat16* w1_bf16, int vocab, int rank, const float* chance, float least,
+                    __nv_bfloat16* out_feat_bf16, Stream stream) {
+    SEPPIA_CHECK(vocab > 0 && rank > 0, "dspark::markov_feature: invalid dims");
+    copy_markov_feat_kernel<<<static_cast<unsigned>((rank + 255) / 256), 256, 0, stream>>>(prev_tok_dev, w1_bf16, vocab, rank, chance, least,
+                                                                                          out_feat_bf16);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void markov_pick(float* logits_f32, const __nv_bfloat16* feat_bf16, const __nv_bfloat16* w2_bf16, int vocab, int rank, float temperature,
+                 uint64_t seed, int pos, const float* chance, float least, float2* block_best, int32_t* out_tok_dev, Stream stream) {
     SEPPIA_CHECK(vocab > 0 && rank >= 0 && rank <= 512 && rank % 8 == 0, "dspark::markov_pick: invalid dims");
-    if (has_markov && rank > 0) {
-        copy_markov_feat_kernel<<<static_cast<unsigned>((rank + 255) / 256), 256, 0, stream>>>(prev_tok_dev, w1_bf16, vocab, rank,
-                                                                                              out_feat_bf16);
-        CUDA_CHECK(cudaGetLastError());
-    }
     const auto blocks = static_cast<unsigned>((vocab + 255) / 256);
     const auto kernel = temperature > 0.0f ? markov_pick_kernel<true> : markov_pick_kernel<false>;
-    kernel<<<blocks, 256, 0, stream>>>(logits_f32, out_feat_bf16, w2_bf16, vocab, has_markov ? rank : 0, temperature, seed, pos, block_best);
+    kernel<<<blocks, 256, 0, stream>>>(logits_f32, feat_bf16, w2_bf16, vocab, feat_bf16 != nullptr && w2_bf16 != nullptr ? rank : 0,
+                                       temperature, seed, pos, chance, least, block_best);
     CUDA_CHECK(cudaGetLastError());
-    pick_best_kernel<<<1, 256, 0, stream>>>(block_best, static_cast<int>(blocks), out_tok_dev);
+    pick_best_kernel<<<1, 256, 0, stream>>>(block_best, static_cast<int>(blocks), chance, least, out_tok_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -207,7 +246,14 @@ void eval_conf_pre_norm(const __nv_bfloat16* hcout_pre_norm_bf16,
     if (n_out <= 0) return;
     eval_conf_pre_norm_kernel<<<static_cast<unsigned>(n_out), 256, 0, stream>>>(
         hcout_pre_norm_bf16, markov_feat_bf16, conf_w_f32, hidden, markov_dim, n_out,
-        out_conf_f32);
+        out_conf_f32, false, true, 0.0f, nullptr);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void rate_guess(const __nv_bfloat16* state_bf16, const __nv_bfloat16* feat_bf16, const float* conf_w_f32, int hidden, int rank, bool is_first,
+                float least, float* out_conf, float* out_chance, Stream stream) {
+    eval_conf_pre_norm_kernel<<<1, 256, 0, stream>>>(state_bf16, feat_bf16, conf_w_f32, hidden, rank, 1, out_conf, true, is_first, least,
+                                                     out_chance);
     CUDA_CHECK(cudaGetLastError());
 }
 

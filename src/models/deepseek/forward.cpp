@@ -9,6 +9,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#include "kernels/moe/spill_ring.h"
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
 #include "models/deepseek/engram.h"
@@ -27,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace seppia::models::deepseek {
@@ -104,6 +106,33 @@ void join_side_mhc(nn::Ctx& c, RuntimeState* state) {
     }
 }
 
+struct GuessBuffers {
+    __nv_bfloat16 *in, *norm;
+    float *logits, *wts;
+    int32_t* ids;
+};
+
+// Which experts this layer will need, beside its attention: the router on the streams as they are, only attention's own part is missing.
+// The CPUs read the likeliest ones ahead (about 87 % of the experts they then need are among the best 8). Runs on the side stream behind
+// compute_mixes, whose results it uses; nothing waits for it but the next work of that stream.
+void guess_experts(const LoadedWeights& weights, RuntimeState* state, const LayerWeights& lw, const __nv_bfloat16* x, const float* pre,
+                   const float* comb, int tokens, const uint8_t* image_mask_dev, const GuessBuffers& g) {
+    if (state == nullptr || state->side_stream.get() == nullptr || state->fork_ev.get() == nullptr || state->join_ev.get() == nullptr ||
+        lw.spill_index < 0 || !weights.spill_moe->reads_ahead()) {
+        return;
+    }
+    const ModelConfig& cfg = weights.cfg;
+    const Stream s = state->side_stream.get();
+    kernels::norm::mhc::pre_collapse_carried(x, comb, pre, tokens, cfg.hidden, cfg.hc_count > 0 ? cfg.hc_count : k_hc_count, g.in, s);
+    kernels::norm::rms_norm(g.in, lw.post_attn_norm, tokens, cfg.hidden, cfg.rms_norm_eps, g.norm, s);
+    kernels::blas::bf16_rows_f32(g.norm, tokens, lw.router_w, cfg.experts, cfg.hidden, g.logits, s);
+    kernels::MoeShape shape = nn::moe_shape(cfg, false);
+    shape.top_k = kernels::moe::k_guess_per_row;
+    kernels::moe::topk(g.logits, lw.router_bias, tokens, g.ids, g.wts, nullptr, s, shape, cfg.router_score, cfg.routed_scaling_factor,
+                       lw.router_bias_vl, image_mask_dev);
+    weights.spill_moe->record_layer_guess(lw.spill_index, tokens, g.ids, s);
+}
+
 void accumulate_expert_freq(std::vector<int64_t>* freq_out, const int32_t* host_idx, int tokens,
                             int top_k, int experts, int chunk_offset, int total_prompt) {
     if (freq_out == nullptr) return;
@@ -145,12 +174,18 @@ void route_spill(nn::Ctx& c, const LayerWeights& lw, const ModelConfig& cfg, con
                        cfg.router_score, cfg.routed_scaling_factor, lw.router_bias_vl, image_mask_dev);
 }
 
+// The two halves of a layer's MoE result, not yet added: for expand_to_norm. Valid until the next work of the main stream but one.
+struct MoeParts {
+    const float* routed = nullptr;
+    const __nv_bfloat16* shared = nullptr;
+};
+
 bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                    const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                    const uint8_t* image_mask_dev, nn::Tensor<__nv_bfloat16> out,
                    const gpu::Facts& facts, const gpu::Paths& paths,
                    std::vector<int64_t>* expert_freq_out, int chunk_prompt_offset,
-                   int total_prompt_tokens) {
+                   int total_prompt_tokens, MoeParts* parts_out = nullptr) {
     const ModelConfig& cfg = weights.cfg;
     const int tokens = x.rows;
     const int hidden = cfg.hidden;
@@ -236,7 +271,12 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                                      slot_idx.data + ko, wts.data + ko, out_f32.data + xo, {});
             weights.spill_moe->record_layer_merge(lw.spill_index, n, idx.data + ko, wts.data + ko,
                                                   out_f32.data + xo, false, nullptr, 0, c.stream,
-                                                  enable_pdl, r0 + n >= tokens);
+                                                  enable_pdl);
+        }
+        if (parts_out != nullptr && overlap_shared && !c.is_measuring()) {
+            CUDA_CHECK(cudaStreamWaitEvent(c.stream, state->join_ev.get(), 0));
+            *parts_out = {out_f32.data, shared_out.data};
+            return true;
         }
         if (!c.is_measuring()) {
             kernels::norm::f32_to_bf16(out_f32.data, out.data,
@@ -459,6 +499,11 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
     auto norm_in = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto sub_out = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto tap_tmp = c.alloc<__nv_bfloat16>(tokens, hidden);
+    const bool can_guess = tokens <= kernels::moe::k_guess_rows;
+    const int guess_rows = can_guess ? tokens : 0;
+    const GuessBuffers guess{c.alloc<__nv_bfloat16>(guess_rows, hidden).data, c.alloc<__nv_bfloat16>(guess_rows, hidden).data,
+                             c.alloc<float>(guess_rows, cfg.experts).data, c.alloc<float>(guess_rows, kernels::moe::k_guess_per_row).data,
+                             c.alloc<int32_t>(guess_rows, kernels::moe::k_guess_per_row).data};
 
     const int n_kv_src = count_kv_sources(sched, num_layers);
     std::vector<nn::Tensor<int32_t>> shared_sel(static_cast<std::size_t>(n_kv_src));
@@ -537,6 +582,9 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
         return;
     }
 
+    // One kernel for what lies between two halves: whether the half that follows has its normed input already.
+    const bool can_fuse = kernels::norm::mhc::can_expand_to_norm(tokens, hidden, hc_count) && !c.is_measuring();
+    bool is_normed = false;
     for (int l = start_layer; l < end_layer; ++l) {
         const LayerWeights& lw = weights.layers[static_cast<std::size_t>(l)];
 
@@ -578,8 +626,12 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
         mhc_params.fn_is_f32 = lw.is_hc_fn_f32;
         launch_side_mhc(c, state, x_cur.data, tokens, lw.hc_attn_fn, lw.hc_attn_scale,
                         lw.hc_attn_bias, nxt_pre.data, post_mix.data, comb_mix.data, mix_parts.data, mhc_params);
+        // Not in a pass that may stop halfway: nothing after that waits for the guess, which still writes its scratch.
+        if (can_guess && !can_skip && !args.skip_ffn && args.half != LayerHalf::attention && !c.is_measuring()) {
+            guess_experts(weights, state, lw, x_cur.data, nxt_pre.data, comb_mix.data, tokens, args.image_mask_dev, guess);
+        }
 
-        if (!c.is_measuring()) {
+        if (!c.is_measuring() && !std::exchange(is_normed, false)) {
             kernels::norm::mhc::pre_collapse(x_cur.data, cur_pre.data, tokens, hidden, hc_count,
                                              sub_in.data, c.stream);
             kernels::norm::rms_norm(sub_in.data, lw.input_norm, tokens, hidden, cfg.rms_norm_eps,
@@ -724,7 +776,17 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
             return;
         }
 
-        if (!c.is_measuring()) {
+        const auto expand_to_norm = [&](const MoeParts& sub, const nn::Tensor<__nv_bfloat16>& from, const nn::Tensor<__nv_bfloat16>& to,
+                                        const float* pre, const float* norm_w) {
+            kernels::norm::mhc::expand_to_norm({.sub_f32 = sub.routed, .sub_bf16 = sub.shared, .res_bf16 = from.data, .post_mix = post_mix.data,
+                                                .comb = comb_mix.data, .pre_mix = pre, .norm_w = norm_w, .out_bf16 = to.data,
+                                                .norm_out_bf16 = norm_in.data, .eps = cfg.rms_norm_eps, .tokens = tokens, .hidden = hidden},
+                                               c.stream);
+        };
+        const bool fuse_ffn = can_fuse && !args.skip_ffn;
+        if (fuse_ffn) {
+            expand_to_norm({nullptr, sub_out.data}, x_cur, x_nxt, nxt_pre.data, lw.post_attn_norm);
+        } else if (!c.is_measuring()) {
             kernels::norm::mhc::post_expand(sub_out.data, x_cur.data, post_mix.data, comb_mix.data,
                                             tokens, hidden, hc_count, x_nxt.data, c.stream);
         }
@@ -738,7 +800,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
         launch_side_mhc(c, state, x_nxt.data, tokens, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_bias,
                         cur_pre.data, post_mix.data, comb_mix.data, mix_parts.data, mhc_params);
 
-        if (!c.is_measuring()) {
+        if (!c.is_measuring() && !fuse_ffn) {
             kernels::norm::mhc::pre_collapse(x_nxt.data, nxt_pre.data, tokens, hidden, hc_count,
                                              sub_in.data, c.stream);
             kernels::norm::rms_norm(sub_in.data, lw.post_attn_norm, tokens, hidden,
@@ -756,9 +818,13 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
             return;
         }
 
+        // Into the next layer, unless something else comes in between.
+        const bool fuse_next = can_fuse && l + 1 < end_layer && !weights.layers[static_cast<std::size_t>(l) + 1].has_engram &&
+                               !edit_plan.mlp_at(l).has_steer();
+        MoeParts parts{};
         const bool joined_side = run_layer_moe(
             c, weights, state, lw, norm_in, args.image_mask_dev, sub_out, facts, paths,
-            args.expert_freq_out, args.chunk_prompt_offset, args.total_prompt_tokens);
+            args.expert_freq_out, args.chunk_prompt_offset, args.total_prompt_tokens, fuse_next ? &parts : nullptr);
 
         if (!c.is_measuring()) {
             const edit::Visit mlp_edit = edit_plan.mlp_at(l);
@@ -769,7 +835,11 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
 
         if (!joined_side) join_side_mhc(c, state);
 
-        if (!c.is_measuring()) {
+        if (fuse_next) {
+            if (parts.shared == nullptr) parts.shared = sub_out.data;
+            expand_to_norm(parts, x_nxt, x_cur, cur_pre.data, weights.layers[static_cast<std::size_t>(l) + 1].input_norm);
+            is_normed = true;
+        } else if (!c.is_measuring()) {
             kernels::norm::mhc::post_expand(sub_out.data, x_nxt.data, post_mix.data, comb_mix.data,
                                             tokens, hidden, hc_count, x_cur.data, c.stream);
         }

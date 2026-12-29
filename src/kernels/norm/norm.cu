@@ -24,6 +24,8 @@ __device__ __forceinline__ T from_f32(float v) {
     else return __float2half_rn(v);
 }
 
+constexpr int k_norm_ahead = 4;
+
 template <class InT, class OutT, class WeightT, bool CenterMean>
 __global__ void __launch_bounds__(k_block_threads)
 row_norm_kernel(const InT* x, const WeightT* __restrict__ weight, const WeightT* __restrict__ bias,
@@ -43,20 +45,46 @@ row_norm_kernel(const InT* x, const WeightT* __restrict__ weight, const WeightT*
         mean = block_reduce_sum_256(sum, shared) / static_cast<float>(cols);
     }
 
+    // Several loads under way at a time: waiting for each costs more than all the arithmetic (most of a short row is waiting).
     float ss = 0.0f;
-    for (int c = static_cast<int>(threadIdx.x); c < cols; c += k_block_threads) {
-        const float d = to_f32(xr[c]) - mean;
-        ss = fmaf(d, d, ss);
+    for (int c0 = static_cast<int>(threadIdx.x); c0 < cols; c0 += k_norm_ahead * k_block_threads) {
+        InT v[k_norm_ahead];
+#pragma unroll
+        for (int i = 0; i < k_norm_ahead; ++i) {
+            if (c0 + i * k_block_threads < cols) v[i] = xr[c0 + i * k_block_threads];
+        }
+#pragma unroll
+        for (int i = 0; i < k_norm_ahead; ++i) {
+            if (c0 + i * k_block_threads < cols) {
+                const float d = to_f32(v[i]) - mean;
+                ss = fmaf(d, d, ss);
+            }
+        }
     }
     const float inv = rsqrtf(block_reduce_sum_256(ss, shared) / static_cast<float>(cols) + eps);
 
-    for (int c = static_cast<int>(threadIdx.x); c < cols; c += k_block_threads) {
-        const float w = weight ? to_f32(weight[c]) : 1.0f;
-        if constexpr (CenterMean) {
-            const float b = bias ? to_f32(bias[c]) : 0.0f;
+    if constexpr (CenterMean) {
+        for (int c = static_cast<int>(threadIdx.x); c < cols; c += k_block_threads) {
+            const float w = weight ? to_f32(weight[c]) : 1.0f, b = bias ? to_f32(bias[c]) : 0.0f;
             yr[c] = from_f32<OutT>(fmaf((to_f32(xr[c]) - mean) * inv, w, b));
-        } else {
-            yr[c] = from_f32<OutT>(to_f32(xr[c]) * inv * w);
+        }
+        return;
+    }
+    for (int c0 = static_cast<int>(threadIdx.x); c0 < cols; c0 += k_norm_ahead * k_block_threads) {
+        InT v[k_norm_ahead];
+        WeightT w[k_norm_ahead];
+#pragma unroll
+        for (int i = 0; i < k_norm_ahead; ++i) {
+            const int c = c0 + i * k_block_threads;
+            if (c < cols) {
+                v[i] = xr[c];
+                if (weight) w[i] = weight[c];
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < k_norm_ahead; ++i) {
+            const int c = c0 + i * k_block_threads;
+            if (c < cols) yr[c] = from_f32<OutT>(to_f32(v[i]) * inv * (weight ? to_f32(w[i]) : 1.0f));
         }
     }
 }

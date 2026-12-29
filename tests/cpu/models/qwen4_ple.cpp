@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -377,6 +378,29 @@ void test_ple_io_modes_cache_clamp_and_prefetch_tsan() {
     worker.cancel_pending();
     worker.shutdown();
     SEPPIA_TEST_EQ(failures.load(), 0);
+
+    // While the disk is kept awake (a read every 2 ms after a job), every way to stop must leave the table free to go.
+    if (!dir_tbl.host_table().is_unbuffered_direct()) return;
+    for (int how = 0; how < 4; ++how) {
+        q4::PleHostTable tbl;
+        SEPPIA_TEST_CHECK(tbl.load_from_bundle(pp, bundle, false) && tbl.enable_direct_io(0));
+        q4::PlePrefetchWorker w;
+        for (int round = 0; round < 3; ++round) {
+            std::vector<std::byte> got(8 * row_bytes), want(8 * row_bytes);
+            const std::vector<int32_t> ids = {round, 9, 200, 31, 77, 255, 0, 128 + round};
+            ram_tbl.gather_rows_raw(ids, want.data());
+            w.submit(q4::PlePrefetchJob{.slot = round & 1, .table = &tbl, .row_ids = ids, .host_dst = got.data()});
+            w.wait_slot(round & 1);
+            SEPPIA_TEST_CHECK(got == want);
+            std::this_thread::sleep_for(std::chrono::milliseconds(7));
+        }
+        if (how == 0) w.drain();
+        if (how == 1) w.cancel_noexcept();
+        if (how == 2) w.shutdown();
+        if (how == 3) w.cancel_pending();
+        tbl = q4::PleHostTable{};
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
 }
 
 }  // namespace

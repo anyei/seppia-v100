@@ -11,6 +11,21 @@ namespace seppia::models {
 
 void run_threads(int count, const std::function<void(int)>& body);  // the first exception comes back to the caller
 
+// While it lives, new pages of this thread come from this CPU node (threads started meanwhile inherit that); below 0 nothing changes. For
+// the small buffers that card and CPUs share: away from the card's node every look across costs more, and which one they got was chance (measured on a
+// machine with two nodes: 10 % of the writing speed). A container needs SYS_NICE for it; without, or with one node, nothing changes.
+class PagesOnNode {
+  public:
+    explicit PagesOnNode(int node) noexcept;
+    ~PagesOnNode();
+    PagesOnNode(const PagesOnNode&) = delete;
+    PagesOnNode& operator=(const PagesOnNode&) = delete;
+
+  private:
+    int old_mode_ = -1;  // -1: nothing to put back
+    unsigned long old_nodes_ = 0;
+};
+
 // Every expert's rows are divided over the CPU nodes, so that all nodes work on every expert, each from its own memory.
 struct NodeRows {
     std::vector<int> nodes;           // CPU node of each part

@@ -297,14 +297,18 @@ class SpillMoe {
 
     kernels::Expert layer_gpu_view(int layer_index) const noexcept;
     void begin_window(Stream compute_stream);
+    // The CPUs may read experts of the next layer ahead (see ExpertPool::read_ahead); SEPPIA_READ_AHEAD=0 turns it off.
+    bool reads_ahead() const noexcept;
+    // ids: kernels::moe::k_guess_per_row for each of up to k_guess_rows rows, likeliest first.
+    void record_layer_guess(int layer_index, int rows, const int32_t* ids_dev, Stream stream);
     void record_layer_ring(int layer_index, int rows, const int32_t* ids_dev,
                            int32_t* remapped_ids_dev, const uint16_t* x_bf16_dev,
                            Stream moe_stream, bool enable_pdl, bool record_log = true);
     void record_layer_merge(int layer_index, int rows, const int32_t* ids_dev, const float* wts_dev,
                             float* out_f32_dev, bool is_per_slot_output,
                             const void* next_dense_weight, std::size_t next_dense_bytes,
-                            Stream moe_stream, bool enable_pdl, bool record_done_event = true);
-    // promote: also copy experts that have become popular to the card. That blocks the caller for 1 to 2 ms per expert.
+                            Stream moe_stream, bool enable_pdl);
+    // promote: also copy experts that have become popular to the card. A thread of its own does that, so it costs the caller nothing.
     void after_graph_launch(Stream compute_stream, bool promote = true);
 
     // Spans: cached experts are computed on the card, the busiest others are copied to it, the CPUs do the rest. No window

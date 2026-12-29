@@ -142,6 +142,8 @@ class DeepSeekRuntime final : public ModelRuntime {
     void settle_cpu_experts();
     // Of the last pass only the first rows were kept; the others do not count as use of their experts.
     void keep_cpu_expert_rows(int rows) noexcept;
+    // Table rows of the word that the next step begins with, from disk to the table's cache in RAM while the draft is made.
+    void read_engram_ahead(int32_t token);
     void ensure_state();
     std::size_t estimate_state_non_kv_bytes(int ctx_tokens) const noexcept;
     void ensure_spec_buffers();
