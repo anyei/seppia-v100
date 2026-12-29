@@ -17,7 +17,7 @@ All numbers were measured on **one** V100 PCIe 32 GB, limited to 200 W.
 | **NemoChonk-Nano-95B** | larger, still quick | **134** | 75 GB |
 | **Qwen3.8-Flash-Next** | larger, long texts | **85 to 89** | 111 GB |
 | **NemoChonk-Flash-422B** | very large | **41 to 48** | about 240 GB |
-| **DeepSeek-V4.1-Flash-1214** | very large | **36** | about 280 GB |
+| **DeepSeek-V4.1-Flash-1214** | very large | **46** | about 280 GB, plus up to 32 GB of cache |
 
 \* A token is a short word or a piece of a longer one.
 

@@ -64,7 +64,7 @@ While the model loads, every request gets a "still loading" answer with the prog
 | NemoChonk-Nano-95B | `compose.nemochonk-nano.yml` | 131,072 | 1 | 30 s | 75 GB |
 | Qwen3.8-Flash-Next | `compose.qwen3.8-flash-next.yml` | 131,072 | 1 | 80 s | 111 GB |
 | NemoChonk-Flash-422B | `compose.nemochonk-flash.yml` | 131,072 | 1 | 2 min | 240 GB |
-| DeepSeek-V4.1-Flash-1214 | `compose.deepseek-v4.1-flash.yml` | 262,144 | 1 | 3 min 20 s (always from the SSD) | 280 GB |
+| DeepSeek-V4.1-Flash-1214 | `compose.deepseek-v4.1-flash.yml` | 262,144 | 1 | 3 min 20 s (always from the SSD) | 280 GB, plus up to 32 GB of cache |
 
 From a disk the start takes as long as the disk needs for the files. The 233 GB of NemoChonk-Flash take about 8 minutes at 500 MB/s, and over 1.5 hours at 40 MB/s.
 
@@ -111,7 +111,9 @@ Send `reasoning_effort` in the request.
 | `--max-batch` | how many conversations run at once. More of them leave less room on the card for experts |
 | `--drafter`, `--drafter-path` | a small helper model that guesses the next words. The large model checks every guess, so the quality stays, and the writing gets much faster |
 | `--draft-tokens` | how many words it guesses at a time |
-| `SEPPIA_MIN_CONFIDENCE` | keep a guess only if the drafter is at least this sure |
+| `SEPPIA_MIN_CONFIDENCE` | keep a guess only if the drafter is at least this sure. DeepSeek: go on guessing while the chance that all guesses so far are right is at least this |
+| `SEPPIA_PLE_IO=direct` | DeepSeek's word table (209 GB) is read from the SSD with many requests at once, instead of one after the other |
+| `SEPPIA_PLE_CACHE` | how much RAM may be used for rows of that table that were already read |
 | `--quant=kv=int8` | the memory of the conversation in 8 bits. The V100 has no fp8; DeepSeek uses `bf16` |
 | `--vram-budget=auto` | use all free memory of the card |
 | `--spill-mode=hybrid` | experts that are not on the card are computed by the processor |

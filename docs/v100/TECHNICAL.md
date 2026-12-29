@@ -40,7 +40,16 @@ Each of them takes certain shapes and formats only. For anything else it says no
 - With two processors, each expert is split into two shares, and each processor works on the share in its own RAM (`node_rows.*`).
 - Popular experts move to the card while the model writes.
 - Long texts are read differently: the missing experts cross the bus once per piece of text and are computed on the card. That is why `--prefill-chunk` matters.
+- MXFP4 experts are computed with 16-bit integers (`mxfp4_s16*`), and the processors start reading the experts that will probably be needed before the card has chosen them.
+- Buffers that the card and the processors share are placed in the RAM next to the card. Before, their place was chance and cost up to 10 % of the writing speed.
+- Experts that move to the card are copied in small pieces by a thread of their own, so that they do not block the results on the bus.
 - `SEPPIA_KEEP_EXPERTS=FILE` keeps the prepared experts in a file on a RAM file system, for a quick next start (NemoChonk with MXFP4 experts, DeepSeek).
+
+**DeepSeek only:**
+
+- The word table is read with many requests at once (`SEPPIA_PLE_IO=direct`), and the rows of the next word are asked for while the drafter still works.
+- The drafter goes on guessing while the chance that all guesses are right is at least 0.45. Before, each single word had to reach 0.6.
+- Many small steps on the card were joined, because a small kernel costs 4 to 8 microseconds whatever it does: `deepseek/small_copies.h`, `mhc::expand_to_norm`.
 
 ## Changes that are not about the V100
 

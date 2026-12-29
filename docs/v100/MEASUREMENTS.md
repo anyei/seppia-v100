@@ -1,6 +1,6 @@
 # Measurements
 
-Everything here was measured on this machine, between 2026-12-25 and 2026-12-28:
+Everything here was measured on this machine, between 2026-12-25 and 2026-12-29:
 
 | | |
 |---|---|
@@ -24,7 +24,7 @@ With the settings of the compose files, pictures switched on, one user:
 | Qwen3.8-27B | UD-Q4_K_XL | **110 t/s** | 34 t/s | 31 to 34 t/s, no drafter |
 | Qwen3.8-Flash-Next | UD-Q4_K_XL | **89 t/s** | 52 t/s | 17 t/s, no drafter |
 | NemoChonk-Flash-422B | MXFP4_MOE | **48.7 t/s**; 41.5 at its default temperature 1.0 | 35.8 t/s (16,384 context) | not measured |
-| DeepSeek-V4.1-Flash-1214 | UD-Q4_K_XL | **36 t/s** | 30 t/s | 13 t/s |
+| DeepSeek-V4.1-Flash-1214 | UD-Q4_K_XL | **46 t/s**; 37 to 43 the first time it sees a text | 37 t/s | 13 t/s |
 
 The comparison with stock is not a race under equal conditions: the settings differ, and stock was mostly run without a drafter. Compare the columns without drafter for a fairer picture.
 
@@ -42,7 +42,7 @@ Both engines get the same model file and the same tokens. Then their opinions ab
 | NemoChonk-Nano-95B, texts up to 10,000 tokens | 216 | 0.0013 | 96.8 % | 0.0012 |
 | NemoChonk-Flash-422B | 187 | 0.00034 | 97.9 % | 0.00015 (same top word 97.0 %) |
 | NemoChonk-Flash-422B, texts up to 10,000 tokens | 216 | 0.0008 | 98.1 % | 0.0010 |
-| DeepSeek-V4.1-Flash-1214 | 231 | 0.0018 | 99.1 % | |
+| DeepSeek-V4.1-Flash-1214 | 231, four times | 0.0022 | 99.1 to 99.6 % | |
 
 Where the top words differ, the two candidates are nearly always almost equally likely. These runs had no drafter. The drafter was checked separately, by letting stock read the finished answers: stock would have chosen the same word at 96 to 99 % of the places, as often as without a drafter.
 
@@ -108,6 +108,20 @@ The step near 860 tokens is known: above it all experts cross the bus to the car
 ### DeepSeek-V4.1-Flash-1214
 40 layers, 15,360 experts, 289 GB, plus a word table of 209 GB that stays on the SSD. A fast SSD is needed.
 
+**Writing**, ten short questions, pictures switched off: 46 to 47 t/s when their rows of the word table are already in RAM, 37 to 43 t/s the first time. Long answers: an essay 40 t/s (temperature 0), a program 55 t/s (temperature 1). The first version wrote 33 to 36 t/s.
+
+**Reading text that it has never seen.** Here the SSD sets the pace: each token needs 48 small reads from the word table, and this SSD does 24,000 to 30,000 of them per second.
+
+| New text | Until the first word | The version before |
+|---|---|---|
+| 835 tokens | 4.0 to 4.6 s | 6.0 to 6.7 s |
+| 5,100 to 5,700 | 11 to 15 s, once 21 s | 23 to 26 s |
+| 11,400 | 20 to 22 s | 26 to 36 s |
+
+With the rows in RAM it reads about 700 tokens/s.
+
+**Very long texts**, measured with the first version:
+
 | Text | Reading | Writing after it |
 |---|---|---|
 | 4,574 tokens | 399 tokens/s | 28 t/s |
@@ -115,7 +129,7 @@ The step near 860 tokens is known: above it all experts cross the bus to the car
 | 130,011 | 569 | 28 |
 | about 234,000 | about 460 | 26 |
 
-All hidden facts were found at every length. The first answers after the start are slower. Long answers are faster: 8,000 tokens at 38.7 t/s.
+All hidden facts were found at every length. The first answers after the start are slower.
 
 ## Measure it yourself
 

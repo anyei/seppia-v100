@@ -15,7 +15,9 @@ services:
       - "${MODELS_DIR:-../../models}/DeepSeek-V4.1-Flash-1214:/models/DeepSeek-V4.1-Flash-1214:ro"
     environment:
       CUDA_DEVICE_ORDER: PCI_BUS_ID
-      SEPPIA_MIN_CONFIDENCE: "0.6"
+      SEPPIA_MIN_CONFIDENCE: "0.45"
+      SEPPIA_PLE_IO: direct
+      SEPPIA_PLE_CACHE: 32gb
     cap_add:
       - SYS_NICE
     ulimits:
